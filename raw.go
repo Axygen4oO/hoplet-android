@@ -23,6 +23,23 @@ type rawCounters struct {
 
 var rawStats rawCounters
 
+func (stats *rawCounters) reset() {
+	stats.sessionsCreated.Store(0)
+	stats.sessionsClosed.Store(0)
+	stats.getConfRawReceived.Store(0)
+	stats.authenticated.Store(0)
+	stats.packetsReceived.Store(0)
+	stats.packetsInjected.Store(0)
+	stats.packetInjectErrors.Store(0)
+	stats.packetsDropped.Store(0)
+	stats.sessionLookupHit.Store(0)
+	stats.rawIPSessionMiss.Store(0)
+	stats.repliesReceived.Store(0)
+	stats.repliesSent.Store(0)
+	stats.repliesDropped.Store(0)
+	stats.unexpectedFirst.Store(0)
+}
+
 func snapshotRawStats() map[string]int64 {
 	return map[string]int64{
 		"session_created": rawStats.sessionsCreated.Load(), "session_lookup_hit": rawStats.sessionLookupHit.Load(),
@@ -48,84 +65,16 @@ type rawTunDevice interface {
 
 // Author model: one RawIP owns workers, each worker writes one transport
 // connection. There is no routerIn/clientIn or logical UDP session layer.
-type rawClientSessions struct {
-	workers          []*downlinkWorker
-	rrIndex, rrCount int
-	chunkStartTs     int64
-}
 type rawRouter struct {
 	file                                                         rawTunDevice
 	mu                                                           sync.RWMutex
-	sessions                                                     map[string]*rawClientSessions
+	sessions                                                     map[string]*downlinkGroup
 	uplinkErrLogged, firstUplink, firstDownlink, noSessionLogged uint32
 	closeOnce                                                    sync.Once
+	closed                                                       bool
 }
 
-const (
-	downlinkMaxDwellMS = 15
-	downlinkWorkerBuf  = 256
-)
-
-var rawBuf2048Pool = sync.Pool{New: func() any { b := make([]byte, 2048); return &b }}
-
-func getBuf2048() []byte { return *rawBuf2048Pool.Get().(*[]byte) }
-func putBuf2048(b []byte) {
-	if cap(b) >= 2048 {
-		b = b[:2048]
-		rawBuf2048Pool.Put(&b)
-	}
-}
-
-type downlinkWorker struct {
-	conn     net.Conn
-	deviceID string
-	sendCh   chan []byte
-	done     chan struct{}
-	stopOnce sync.Once
-}
-
-func newDownlinkWorker(conn net.Conn, deviceID string) *downlinkWorker {
-	w := &downlinkWorker{conn: conn, deviceID: deviceID, sendCh: make(chan []byte, downlinkWorkerBuf), done: make(chan struct{})}
-	go w.run()
-	return w
-}
-func (w *downlinkWorker) run() {
-	defer close(w.done)
-	for pkt := range w.sendCh {
-		if _, err := w.conn.Write(pkt); err != nil {
-			rawStats.repliesDropped.Add(1)
-		} else {
-			atomic.AddInt64(&totalBytesToClient, int64(len(pkt)))
-			rawStats.repliesSent.Add(1)
-		}
-		putBuf2048(pkt)
-	}
-}
-func (w *downlinkWorker) enqueue(pkt []byte) bool {
-	select {
-	case w.sendCh <- pkt:
-		return true
-	default:
-		rawStats.repliesDropped.Add(1)
-		putBuf2048(pkt)
-		return false
-	}
-}
-func (w *downlinkWorker) stop() { w.stopOnce.Do(func() { close(w.sendCh); <-w.done }) }
-func downlinkChunkSizeFor(pktSize int) int {
-	switch {
-	case pktSize > 1100:
-		return 64
-	case pktSize >= 701:
-		return 24
-	case pktSize >= 301:
-		return 8
-	case pktSize >= 101:
-		return 3
-	default:
-		return 1
-	}
-}
+const rawDownlinkWorkerBuf = 256
 
 func newRawRouter(ctx context.Context) (*rawRouter, error) {
 	runCmdSilent("ip", "link", "del", rawIfaceName)
@@ -145,7 +94,7 @@ func newRawRouter(ctx context.Context) (*rawRouter, error) {
 		_ = tunFile.Close()
 		return nil, err
 	}
-	r := &rawRouter{file: tunFile, sessions: make(map[string]*rawClientSessions)}
+	r := &rawRouter{file: tunFile, sessions: make(map[string]*downlinkGroup)}
 	context.AfterFunc(ctx, func() { _ = r.Close() })
 	go r.downlinkLoop()
 	log.Printf("[RAW] TUN %s поднят (%s), MTU %d", rawIfaceName, rawServerCIDR, rawMTU)
@@ -165,7 +114,8 @@ func (r *rawRouter) Close() error {
 		for _, s := range r.sessions {
 			ws = append(ws, s.workers...)
 		}
-		r.sessions = make(map[string]*rawClientSessions)
+		r.closed = true
+		r.sessions = nil
 		r.mu.Unlock()
 		for _, w := range ws {
 			w.stop()
@@ -186,77 +136,60 @@ func (r *rawRouter) downlinkLoop() {
 			continue
 		}
 		dst := net.IP(pkt[16:20]).String()
-		w := r.pickDownlinkConn(dst, len(pkt))
-		if w == nil {
+		if !r.routeDownlink(dst, pkt) {
 			rawStats.rawIPSessionMiss.Add(1)
 			if atomic.CompareAndSwapUint32(&r.noSessionLogged, 0, 1) {
 				log.Printf("[RAW] downlink: нет сессии для %s", dst)
 			}
 			continue
 		}
-		rawStats.sessionLookupHit.Add(1)
-		rawStats.repliesReceived.Add(1)
-		if atomic.CompareAndSwapUint32(&r.firstDownlink, 0, 1) {
-			log.Printf("[RAW] Первый downlink-пакет доставлен клиенту %s (%d байт)", dst, len(pkt))
-		}
-		out := getBuf2048()[:len(pkt)]
-		copy(out, pkt)
-		w.enqueue(out)
 	}
 }
-func (r *rawRouter) pickDownlinkConn(dst string, pktSize int) *downlinkWorker {
+func (r *rawRouter) routeDownlink(dst string, pkt []byte) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	s := r.sessions[dst]
 	if s == nil || len(s.workers) == 0 {
+		r.mu.Unlock()
+		return false
+	}
+	sent := s.enqueue(pkt)
+	r.mu.Unlock()
+	rawStats.sessionLookupHit.Add(1)
+	rawStats.repliesReceived.Add(1)
+	if !sent {
+		rawStats.repliesDropped.Add(1)
+	} else if atomic.CompareAndSwapUint32(&r.firstDownlink, 0, 1) {
+		log.Printf("[RAW] Первый downlink-пакет поставлен в очередь для %s (%d байт)", dst, len(pkt))
+	}
+	return true
+}
+func (r *rawRouter) register(ip string, conn net.Conn) *downlinkWorker {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
 		return nil
 	}
-	if s.rrIndex >= len(s.workers) {
-		s.rrIndex = 0
-	}
-	now := time.Now().UnixMilli()
-	if s.chunkStartTs == 0 {
-		s.chunkStartTs = now
-	} else if now-s.chunkStartTs >= downlinkMaxDwellMS {
-		s.rrIndex = (s.rrIndex + 1) % len(s.workers)
-		s.rrCount = 0
-		s.chunkStartTs = now
-	}
-	w := s.workers[s.rrIndex]
-	s.rrCount++
-	if s.rrCount >= downlinkChunkSizeFor(pktSize) {
-		s.rrIndex = (s.rrIndex + 1) % len(s.workers)
-		s.rrCount = 0
-		s.chunkStartTs = now
-	}
-	return w
-}
-func (r *rawRouter) register(ip string, conn net.Conn, deviceID string) *downlinkWorker {
-	w := newDownlinkWorker(conn, deviceID)
-	r.mu.Lock()
+	w := newDownlinkWorker(conn, rawDownlinkWorkerBuf, func(n int, err error) {
+		if err != nil {
+			rawStats.repliesDropped.Add(1)
+			return
+		}
+		atomic.AddInt64(&totalBytesToClient, int64(n))
+		rawStats.repliesSent.Add(1)
+	})
 	s := r.sessions[ip]
 	if s == nil {
-		s = &rawClientSessions{}
+		s = &downlinkGroup{}
 		r.sessions[ip] = s
 		rawStats.sessionsCreated.Add(1)
 	}
 	s.workers = append(s.workers, w)
-	r.mu.Unlock()
 	return w
 }
 func (r *rawRouter) unregister(ip string, w *downlinkWorker) {
 	r.mu.Lock()
 	if s := r.sessions[ip]; s != nil {
-		for i, x := range s.workers {
-			if x == w {
-				s.workers = append(s.workers[:i], s.workers[i+1:]...)
-				break
-			}
-		}
-		if s.rrIndex >= len(s.workers) {
-			s.rrIndex = 0
-		}
-		s.rrCount = 0
+		s.remove(w)
 		if len(s.workers) == 0 {
 			delete(r.sessions, ip)
 			rawStats.sessionsClosed.Add(1)
@@ -283,6 +216,9 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	}
 	_ = clientConn.SetReadDeadline(time.Time{})
 	first := string(buf[:n])
+	if handleTransportProbe(clientConn, first) {
+		return
+	}
 	isGetConf := strings.HasPrefix(first, "GETCONF_RAW:")
 	isAuth := strings.HasPrefix(first, "AUTH:")
 	if !isGetConf && !isAuth {
@@ -314,7 +250,10 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 	}
 	untrack := trackCredentialConnection(password, deviceID, clientConn)
 	defer untrack()
-	w := router.register(assignedIP, clientConn, deviceID)
+	w := router.register(assignedIP, clientConn)
+	if w == nil {
+		return
+	}
 	defer router.unregister(assignedIP, w)
 	activeDevicesMu.Lock()
 	activeDevices[deviceID]++

@@ -540,6 +540,11 @@ setup_wdtt_service() {
     STAGED_UNIT="$unit_tmp"
     rm -f -- "$unit_tmp" || die "failed to prepare systemd unit staging file"
 
+    local api_args=""
+    if [ -f "$WDTT_CONFIG_DIR/api-fullchain.pem" ] && [ -f "$WDTT_CONFIG_DIR/api-privkey.pem" ]; then
+        api_args="-api-tls-cert $WDTT_CONFIG_DIR/api-fullchain.pem -api-tls-key $WDTT_CONFIG_DIR/api-privkey.pem"
+    fi
+
     if ! cat > "$unit_tmp" << WDTTSVC
 [Unit]
 Description=Hoplet VPN Server
@@ -550,7 +555,7 @@ Wants=network-online.target
 Type=simple
 ExecStartPre=-/usr/bin/env bash -c "ip link show ${WDTT_IFACE} >/dev/null 2>&1 && ip link del ${WDTT_IFACE} 2>/dev/null || true"
 ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p udp --dport ${DIRECT_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DIRECT_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p udp --dport ${RAW_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${RAW_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p udp --dport ${WG_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${WG_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; fi"
-ExecStart=/usr/local/bin/wdtt-server -listen 0.0.0.0:${DTLS_PORT} -listen-direct 0.0.0.0:${DIRECT_PORT} -listen-raw 0.0.0.0:${RAW_PORT} -wg-port ${WG_PORT} -config-dir ${WDTT_CONFIG_DIR} ${WDTT_ARGS}
+ExecStart=/usr/local/bin/wdtt-server -listen 0.0.0.0:${DTLS_PORT} -listen-direct 0.0.0.0:${DIRECT_PORT} -listen-raw 0.0.0.0:${RAW_PORT} -wg-port ${WG_PORT} -config-dir ${WDTT_CONFIG_DIR} ${api_args} ${WDTT_ARGS}
 Restart=always
 RestartSec=5
 LimitNOFILE=65535
@@ -615,6 +620,11 @@ start_wdtt() {
         echo "   Direct: порт ${DIRECT_PORT}"
         echo "   WG:   порт ${WG_PORT}"
         echo "   SSH:  порт ${SSH_PORT}"
+        if [ -s "$WDTT_CONFIG_DIR/api-fullchain.pem" ] && [ -s "$WDTT_CONFIG_DIR/api-privkey.pem" ]; then
+            echo "   API подписок: HTTPS на TCP-порту ${DTLS_PORT}"
+        else
+            log_warn "API подписок работает по HTTP. Для приложения требуется HTTPS с доверенным сертификатом на адрес профиля."
+        fi
     else
         echo "⚠️ Сервис wdtt не запустился. Статус: $status"
         echo "   Последние логи доступны через journalctl -u wdtt"
@@ -714,7 +724,9 @@ main() {
 
     case "$action" in
         status|--status|-s)       do_status ;;
-        uninstall|--uninstall|-u) do_uninstall ;;
+        uninstall|--uninstall|-u)
+            do_uninstall
+            ;;
         install|--install|-i|*)
             wdtt_cleanup
             setup_sysctl
@@ -722,6 +734,7 @@ main() {
             setup_wdtt_binary
             setup_wdtt_service
             start_wdtt
+            echo 'WDTT_DEPLOY_OK'
             ;;
     esac
 }

@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -335,7 +337,11 @@ func safePushUserLabel(email string) string {
 func handlePushCallback(token string, adminID int64, data string, messageID int, messageText string) bool {
 	switch {
 	case data == "push_devices":
-		showPushDevices(token, adminID, messageID)
+		showPushDevicesPage(token, adminID, messageID, 0)
+		return true
+	case strings.HasPrefix(data, "push_devices_page_"):
+		page, _ := strconv.Atoi(strings.TrimPrefix(data, "push_devices_page_"))
+		showPushDevicesPage(token, adminID, messageID, page)
 		return true
 	case data == "push_new":
 		startPushWizard(token, adminID)
@@ -511,10 +517,18 @@ func findPushRegistrationByShortID(short string) string {
 }
 
 func showPushDevices(token string, adminID int64, messageID int) {
+	showPushDevicesPage(token, adminID, messageID, 0)
+}
+
+type pushDeviceAdminRow struct {
+	id, email, state string
+	lastSeen         int64
+}
+
+func snapshotPushDeviceAdminRows() []pushDeviceAdminRow {
 	dbMutex.Lock()
-	active, disabled, invalid := 0, 0, 0
-	lines := "📱 PUSH-УСТРОЙСТВА\n\n"
-	keyboard := [][]map[string]interface{}{}
+	defer dbMutex.Unlock()
+	rows := make([]pushDeviceAdminRow, 0, len(db.PushRegistrations))
 	for id, reg := range db.PushRegistrations {
 		if reg == nil {
 			continue
@@ -522,22 +536,56 @@ func showPushDevices(token string, adminID int64, messageID int) {
 		state := "отключено"
 		if reg.PushCapabilityState == "invalid" {
 			state = "недействительно"
-			invalid++
 		} else if reg.Enabled && reg.Preferences.Enabled {
 			state = "активно"
+		}
+		rows = append(rows, pushDeviceAdminRow{id: id, email: reg.UserEmail, state: state, lastSeen: reg.LastSeenAt})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].id < rows[j].id })
+	return rows
+}
+
+func showPushDevicesPage(token string, adminID int64, messageID, page int) {
+	rows := snapshotPushDeviceAdminRows()
+	page, pages := clampTelegramPage(page, len(rows))
+	start, end := page*telegramListPageSize, (page+1)*telegramListPageSize
+	if end > len(rows) {
+		end = len(rows)
+	}
+	active, disabled, invalid := 0, 0, 0
+	for _, row := range rows {
+		switch row.state {
+		case "активно":
 			active++
-		} else {
+		case "недействительно":
+			invalid++
+		default:
 			disabled++
 		}
-		lines += fmt.Sprintf("%s · %s · %s · %s\n", shortPushID(id), safePushUserLabel(reg.UserEmail), state, time.Unix(reg.LastSeenAt, 0).Local().Format("02.01 15:04"))
+	}
+	lines := "📱 PUSH-УСТРОЙСТВА\n\n"
+	keyboard := [][]map[string]interface{}{}
+	if len(rows) == 0 {
+		lines += "Устройства отсутствуют.\n"
+	}
+	for _, row := range rows[start:end] {
+		lines += fmt.Sprintf("%s · %s · %s · %s\n", shortPushID(row.id), safePushUserLabel(row.email), row.state, time.Unix(row.lastSeen, 0).Local().Format("02.01 15:04"))
 		label, action := "✅ Включить", "push_enable_"
-		if state == "активно" {
+		if row.state == "активно" {
 			label, action = "⛔ Отключить", "push_disable_"
 		}
-		keyboard = append(keyboard, []map[string]interface{}{{"text": label, "callback_data": action + shortPushID(id)}})
+		keyboard = append(keyboard, []map[string]interface{}{{"text": label, "callback_data": action + shortPushID(row.id)}})
 	}
-	dbMutex.Unlock()
 	lines += fmt.Sprintf("\nАктивных: %d\nОтключено: %d\nНедействительных: %d", active, disabled, invalid)
+	pageRow := []map[string]interface{}{}
+	if page > 0 {
+		pageRow = append(pageRow, map[string]interface{}{"text": "⬅️", "callback_data": fmt.Sprintf("push_devices_page_%d", page-1)})
+	}
+	pageRow = append(pageRow, map[string]interface{}{"text": fmt.Sprintf("%d/%d", page+1, pages), "callback_data": fmt.Sprintf("push_devices_page_%d", page)})
+	if page+1 < pages {
+		pageRow = append(pageRow, map[string]interface{}{"text": "➡️", "callback_data": fmt.Sprintf("push_devices_page_%d", page+1)})
+	}
+	keyboard = append(keyboard, pageRow)
 	keyboard = append(keyboard, []map[string]interface{}{{"text": "◀️ Назад", "callback_data": "panel_main"}})
 	markup := map[string]interface{}{"inline_keyboard": keyboard}
 	if messageID > 0 {

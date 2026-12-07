@@ -1,12 +1,18 @@
 package com.wdtt.client
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class HashCheckResult(
     val hash: String,
@@ -16,9 +22,9 @@ data class HashCheckResult(
 
 object HashCheckHelper {
     /**
-     * Проверяет VK-хеши через libclient.so `-check-hashes`.
-     * Порядок слотов в [hashes] = Pair(slot, hash), slot обычно 1..4.
-     * [onUpdate] вызывается с Main не гарантируется — обновляйте UI через callback сами.
+     * Проверяет хеши в выбранном режиме входа. Для повторяющихся хешей один
+     * результат используется во всех соответствующих слотах.
+     * [onUpdate] вызывается в контексте проверки, вне Main.
      */
     suspend fun checkHashes(
         context: Context,
@@ -26,21 +32,75 @@ object HashCheckHelper {
         captchaMode: String = "auto",
         vkAnonPath: String = "vkcalls",
         goDnsArg: String = "yandex",
-        onUpdate: (Int, HashCheckResult) -> Unit = { _, _ -> },
+        useVkAccount: Boolean = false,
+        onUpdate: suspend (Int, HashCheckResult) -> Unit = { _, _ -> },
     ): Map<Int, HashCheckResult> = withContext(Dispatchers.IO) {
         if (hashes.isEmpty()) return@withContext emptyMap()
 
+        val slotsByHash = hashes.groupBy(keySelector = { it.second }, valueTransform = { it.first })
+        val uniqueHashes = slotsByHash.keys
+        val report: suspend (HashCheckResult) -> Unit = { result ->
+            for (slot in slotsByHash.getValue(result.hash)) onUpdate(slot, result)
+        }
+        val results = if (useVkAccount) {
+            checkWithAccount(context, uniqueHashes, report)
+        } else {
+            checkAnonymously(context, uniqueHashes, captchaMode, vkAnonPath, goDnsArg, report)
+        }
+        hashes.associate { (slot, hash) -> slot to results.getValue(hash) }
+    }
+
+    private suspend fun checkWithAccount(
+        context: Context,
+        hashes: Set<String>,
+        report: suspend (HashCheckResult) -> Unit,
+    ): Map<String, HashCheckResult> {
+        val results = mutableMapOf<String, HashCheckResult>()
+        var cancelled = false
+        for (hash in hashes) {
+            val result = when {
+                cancelled -> HashCheckResult(hash, "cancelled", "Остановлено")
+                !VkAuthWebViewManager.hasVkSessionCookie() ->
+                    HashCheckResult(hash, "auth_required", "Войдите в аккаунт в разделе «ВКонтакте» и повторите проверку")
+                else -> {
+                    report(HashCheckResult(hash, "checking", "Входим в звонок через аккаунт VK…"))
+                    val auth = VkAuthWebViewManager.authenticate(context, hash)
+                    auth.fold(
+                        onSuccess = { HashCheckResult(hash, "ok", "Получены параметры TURN через аккаунт VK") },
+                        onFailure = { error ->
+                            if (error is CancellationException) throw error
+                            cancelled = error.message == "Cancelled"
+                            if (cancelled) HashCheckResult(hash, "cancelled", "Остановлено")
+                            else HashCheckResult(hash, "error", error.message ?: "Не удалось войти в звонок VK")
+                        },
+                    )
+                }
+            }
+            results[hash] = result
+            report(result)
+        }
+        return results
+    }
+
+    private suspend fun checkAnonymously(
+        context: Context,
+        hashes: Set<String>,
+        captchaMode: String,
+        vkAnonPath: String,
+        goDnsArg: String,
+        report: suspend (HashCheckResult) -> Unit,
+    ): Map<String, HashCheckResult> = coroutineScope {
         val binaryPath = context.applicationInfo.nativeLibraryDir + "/libclient.so"
         if (!java.io.File(binaryPath).exists()) {
-            return@withContext hashes.associate { (slot, hash) ->
-                slot to HashCheckResult(hash, "error", "Бинарный клиент не найден")
+            return@coroutineScope hashes.associateWith { hash ->
+                HashCheckResult(hash, "error", "Бинарный клиент не найден")
             }
         }
 
         val cmd = mutableListOf(
             binaryPath,
             "-check-hashes",
-            "-vk", hashes.joinToString(",") { it.second },
+            "-vk", hashes.joinToString(","),
             "-captcha-mode", captchaMode,
             "-vk-auth", "anonymous",
             "-vk-anon-path", if (vkAnonPath.equals("legacy", true)) "legacy" else "vkcalls",
@@ -60,23 +120,24 @@ object HashCheckHelper {
             }
             .start()
 
-        val byOrder = hashes.mapIndexed { order, pair -> (order + 1) to pair }.toMap()
-        val parsed = mutableMapOf<Int, HashCheckResult>()
-        var timedOut = false
-        var currentSlot: Int? = null
+        val parsed = mutableMapOf<String, HashCheckResult>()
+        val timedOut = AtomicBoolean(false)
+        var currentHash: String? = null
         val timeoutMs = (hashes.size * 100_000L).coerceAtLeast(90_000L)
-        var cleanedUp = false
         val startedAutoWebView = !TunnelManager.enabled.value
 
-        fun cleanup() {
-            if (cleanedUp) return
-            cleanedUp = true
+        fun stopProcess() {
+            ManlCaptchaWebViewManager.cancelCaptcha(process)
             if (process.isAlive) {
                 runCatching { process.destroyForcibly() }
             }
-            ManlCaptchaWebViewManager.cancelCaptcha()
-            if (startedAutoWebView && !TunnelManager.enabled.value) {
-                CaptchaWebViewManager.onTunnelStop()
+        }
+
+        val processCancellation = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                stopProcess()
             }
         }
 
@@ -88,8 +149,8 @@ object HashCheckHelper {
             try {
                 Thread.sleep(timeoutMs)
                 if (process.isAlive) {
-                    timedOut = true
-                    process.destroyForcibly()
+                    timedOut.set(true)
+                    stopProcess()
                 }
             } catch (_: InterruptedException) {
             }
@@ -106,47 +167,30 @@ object HashCheckHelper {
                 val line = reader.readLine() ?: break
                 when {
                     line.startsWith("HASH_CHECK_START|") -> {
-                        val parts = line.split("|", limit = 3)
-                        val order = parts.getOrNull(1)?.toIntOrNull() ?: continue
-                        val original = byOrder[order] ?: continue
-                        currentSlot = original.first
-                        val result = HashCheckResult(
-                            hash = original.second,
-                            status = "checking",
-                            message = "Проверяется VK Хеш ${original.first}"
-                        )
-                        parsed[original.first] = result
-                        onUpdate(original.first, result)
+                        currentHash = line.split("|", limit = 3).getOrNull(2)
+                        val hash = currentHash?.takeIf { it in hashes } ?: continue
+                        report(HashCheckResult(hash, "checking", "Проверяем VK-хеш…"))
                     }
 
                     line.startsWith("CAPTCHA_SOLVE|") -> {
                         val payload = line.substringAfter("CAPTCHA_SOLVE|")
                         val parts = payload.split("|", limit = 3)
-                        val slot = currentSlot
                         val mode = parts.getOrNull(0).orEmpty()
                         val redirectUri = parts.getOrNull(1).orEmpty()
                         val sessionToken = parts.getOrNull(2).orEmpty()
-                        val currentHash = slot?.let { parsed[it]?.hash }
-                            ?: hashes.firstOrNull { it.first == slot }?.second
-                            ?: ""
 
-                        if (slot != null && redirectUri.isNotBlank() && sessionToken.isNotBlank()) {
-                            val solving = HashCheckResult(
-                                hash = currentHash,
-                                status = "solving_captcha",
-                                message = "VK запросил капчу, решаем…"
-                            )
-                            parsed[slot] = solving
-                            onUpdate(slot, solving)
+                        if (redirectUri.isNotBlank() && sessionToken.isNotBlank()) {
+                            currentHash?.takeIf { it in hashes }?.let { hash ->
+                                report(HashCheckResult(hash, "solving_captcha", "VK запросил капчу, решаем…"))
+                            }
 
                             val captchaResult = runCatching {
                                 val normalized = mode.lowercase().trim()
                                 if (normalized == "manual") {
-                                    ManlCaptchaWebViewManager.solveCaptchaAsync(
-                                        context,
-                                        redirectUri,
-                                        sessionToken
-                                    )
+                                    when (val result = ManlCaptchaWebViewManager.solveCaptcha(context, redirectUri, process)) {
+                                        is ManualCaptchaResult.Success -> result.token
+                                        is ManualCaptchaResult.Failure -> "error:${result.reason.protocolError}"
+                                    }
                                 } else {
                                     CaptchaWebViewManager.solveCaptchaAsync(
                                         redirectUri,
@@ -154,6 +198,7 @@ object HashCheckHelper {
                                     )
                                 }
                             }.getOrElse { err ->
+                                if (err is CancellationException) throw err
                                 "error:${err.message ?: "captcha failed"}"
                             }
 
@@ -168,38 +213,44 @@ object HashCheckHelper {
                     line.startsWith("HASH_CHECK|") -> {
                         val parts = line.split("|", limit = 5)
                         if (parts.size >= 5) {
-                            val order = parts[1].toIntOrNull() ?: continue
-                            val original = byOrder[order] ?: continue
-                            currentSlot = null
-                            val result = HashCheckResult(
-                                hash = parts[2],
-                                status = parts[3],
-                                message = parts[4].ifBlank { defaultMessage(parts[3]) }
-                            )
-                            parsed[original.first] = result
-                            onUpdate(original.first, result)
+                            currentHash = null
+                            val hash = parts[2].takeIf { it in hashes } ?: continue
+                            val result = anonymousResult(hash, parts[3], parts[4])
+                            parsed[hash] = result
+                            report(result)
                         }
                     }
                 }
             }
 
             process.waitFor()
-        } catch (_: Exception) {
-            cleanup()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: java.io.IOException) {
+            // A stopped process can close its streams before a final result arrives.
         } finally {
             killer.interrupt()
-            cleanup()
+            processCancellation.cancel()
+            stopProcess()
+            if (startedAutoWebView && !TunnelManager.enabled.value) {
+                CaptchaWebViewManager.onTunnelStop()
+            }
         }
 
-        hashes.associate { (slot, hash) ->
-            val fallbackStatus = if (timedOut) "network" else "error"
-            val fallbackMessage = if (timedOut) {
-                "Проверка не завершилась за отведённое время"
+        hashes.associateWith { hash ->
+            parsed[hash] ?: if (timedOut.get()) {
+                HashCheckResult(hash, "network", "Проверка не завершилась за отведённое время")
             } else {
-                "Нет ответа проверки"
+                HashCheckResult(hash, "error", "Нет ответа проверки")
             }
-            slot to (parsed[slot] ?: HashCheckResult(hash, fallbackStatus, fallbackMessage))
         }
+    }
+
+    internal fun anonymousResult(hash: String, status: String, message: String): HashCheckResult {
+        if (status == "auth_required" || message.contains("call requires auth", ignoreCase = true)) {
+            return HashCheckResult(hash, "auth_required", "Для гостевого входа нужна ссылка, которая открывается без аккаунта VK")
+        }
+        return HashCheckResult(hash, status, message.ifBlank { defaultMessage(status) })
     }
 
     fun statusLabel(status: String): String = when (status) {
@@ -208,6 +259,7 @@ object HashCheckHelper {
         "captcha" -> "капча"
         "limited" -> "лимит"
         "network" -> "сеть"
+        "auth_required" -> "нужен вход"
         "checking" -> "проверка"
         "solving_captcha" -> "капча…"
         "pending" -> "очередь"

@@ -17,7 +17,7 @@ class SettingsDialogContractTest {
 
     private val appSettingsDialog: String by lazy {
         settingsSource.substringAfter("if (showAppSettingsDialog) {")
-            .substringBefore("if (showGeneralSettingsDialog) {")
+            .substringBefore("if (showGeneralSettingsDialog")
     }
 
     @Test

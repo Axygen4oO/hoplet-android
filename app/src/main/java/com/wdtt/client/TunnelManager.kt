@@ -3,10 +3,12 @@ package com.wdtt.client
 import android.annotation.SuppressLint
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -15,6 +17,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import android.os.SystemClock
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -23,6 +29,7 @@ import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -50,6 +57,10 @@ private data class RecoverySession(
     val startedAtMs: Long,
     val loggedSteps: MutableSet<String> = mutableSetOf(),
 )
+
+private class CaptchaReply(val value: String, val stopTunnel: Boolean = false)
+
+private class ManualCaptchaFailure(val reason: ManualCaptchaEnd) : IllegalStateException(reason.message)
 
 object TunnelManager {
     // 100% защита от утечек: единый управляемый глобальный Scope
@@ -85,8 +96,11 @@ object TunnelManager {
     private var processStartedAtMs = 0L
     private var lastActiveAtMs = 0L
     private var lastStatsReceivedAtMs = 0L
-    private var lastReconnectAtMs = 0L
+    @Volatile private var lastReconnectAtMs = 0L
     private val reconnectMutex = Mutex()
+    @Volatile private var recoveryGeneration = 0L
+    @Volatile private var networkPaused = false
+    @Volatile private var subscriptionChecked = false
 
     private const val STALE_STATS_MS = 90_000L
     private const val HEALTH_CHECK_GRACE_MS = 120_000L
@@ -276,8 +290,8 @@ val showBlockerWarning = MutableStateFlow(false)
 
     val cooldownSeconds = MutableStateFlow(0)
     private var cooldownJob: Job? = null
-    @Volatile
-    private var connectingStartedAtMs = 0L
+    private val _connectionAttemptStartedAt = MutableStateFlow<Long?>(null)
+    val connectionAttemptStartedAt = _connectionAttemptStartedAt.asStateFlow()
     private val startGate = Any()
 
     /** Диагностика входа без раскрытия секрета: plaintext никогда не пишется в лог. */
@@ -315,12 +329,14 @@ val showBlockerWarning = MutableStateFlow(false)
     }
 
     /** Сразу показывает статус на вкладке «Логи», ещё до старта сервиса / VK auth. */
-    fun beginConnecting(hint: String = "Подключение…") {
-        if (enabled.value) return
-        connectingStartedAtMs = System.currentTimeMillis()
-        enabled.value = true
-        isConnecting.value = true
-        stats.value = hint
+    fun beginConnecting(startedAtMs: Long = SystemClock.elapsedRealtime()) {
+        synchronized(startGate) {
+            if (enabled.value) return
+            _connectionAttemptStartedAt.value = startedAtMs
+            enabled.value = true
+            isConnecting.value = true
+            stats.value = "Подключение…"
+        }
     }
 
     fun cancelConnectingIfNeeded() {
@@ -437,64 +453,73 @@ val showBlockerWarning = MutableStateFlow(false)
     fun start(context: Context, params: TunnelParams, isSwitching: Boolean = false, forceStart: Boolean = false) {
         android.util.Log.d("WDTT", "TunnelManager.start() called. isSwitching=$isSwitching, forceStart=$forceStart, running=${running.value}, connecting=${isConnecting.value}")
         synchronized(startGate) {
+            if (isSwitching && (!enabled.value || networkPaused)) return
             if (running.value && !isSwitching) return
             // Повторный START (сервис/UI) не должен убивать текущий вход в звонок.
             if (!isSwitching && startJob?.isActive == true) {
                 android.util.Log.d("WDTT", "start() ignored: connect already in progress")
                 return
             }
-        }
-
-        val appContext = context.applicationContext // Защита от Memory Leak
-        currentParams = params
-
-        if (!isSwitching) {
-            clearLogs()
-            config.value = null
-            connectingStartedAtMs = System.currentTimeMillis()
-            enabled.value = true
-            isConnecting.value = true
-            stats.value = "Ожидание данных..."
-            updateLog("start_progress", "Подключение…", 0, false)
-            ConnectionProgressManager.beginConnection(
-                transportLabel = transportDiagnosticLabel(params.transportMode.resolveForRuntime())
-            )
-
-            detailedLogsJob?.cancel()
-            detailedLogsJob = scope.launch {
-                SettingsStore(appContext).detailedLogs.collect {
-                    isDetailedLogsEnabled = it
-                }
+            if (!isSwitching) {
+                recoveryGeneration++
+                networkPaused = false
+                subscriptionChecked = false
             }
-            floodCount = 0
-            mismatchCount = 0
-            refusedCount = 0
-            currentHashErrorCount = 0
-            wrapAuthTimeoutCount = 0
-            processStartedAtMs = 0L
-            lastActiveAtMs = 0L
-            lastStatsReceivedAtMs = 0L
-            activeHashIndex = 0
+            val generation = recoveryGeneration
+
+            val appContext = context.applicationContext // Защита от Memory Leak
             currentParams = params
-            lastContext = java.lang.ref.WeakReference(appContext)
-            forceRegenerateUA = false
-            currentCaptchaMode = params.captchaMode
-            currentCaptchaSolveMethod = params.captchaSolveMethod
-            activeProfileId = ""
-            lastSavedTrafficMb = 0.0
-            lastSessionTrafficMb = 0.0
-        }
 
-        val rawMode = params.transportMode.resolveForRuntime().isRawTun()
-        rawTunSocketName = if (rawMode) TunFdBridge.newSocketName() else null
-        wgHelper = if (rawMode) null else WireGuardHelper(appContext)
+            if (!isSwitching) {
+                clearLogs()
+                config.value = null
+                if (!enabled.value || _connectionAttemptStartedAt.value == null) {
+                    _connectionAttemptStartedAt.value = SystemClock.elapsedRealtime()
+                }
+                enabled.value = true
+                isConnecting.value = true
+                stats.value = "Ожидание данных..."
+                updateLog("start_progress", "Подключение…", 0, false)
+                ConnectionProgressManager.beginConnection(
+                    transportLabel = transportDiagnosticLabel(params.transportMode.resolveForRuntime())
+                )
 
-        synchronized(startGate) {
-            if (!isSwitching && startJob?.isActive == true) {
-                android.util.Log.d("WDTT", "start() ignored after prepare: already in progress")
-                return
+                detailedLogsJob?.cancel()
+                detailedLogsJob = scope.launch {
+                    SettingsStore(appContext).detailedLogs.collect {
+                        isDetailedLogsEnabled = it
+                    }
+                }
+                floodCount = 0
+                mismatchCount = 0
+                refusedCount = 0
+                currentHashErrorCount = 0
+                wrapAuthTimeoutCount = 0
+                processStartedAtMs = 0L
+                lastActiveAtMs = 0L
+                lastStatsReceivedAtMs = 0L
+                activeHashIndex = 0
+                currentParams = params
+                lastContext = java.lang.ref.WeakReference(appContext)
+                forceRegenerateUA = false
+                currentCaptchaMode = params.captchaMode
+                currentCaptchaSolveMethod = params.captchaSolveMethod
+                activeProfileId = ""
+                lastSavedTrafficMb = 0.0
+                lastSessionTrafficMb = 0.0
             }
+
+            val rawMode = params.transportMode.resolveForRuntime().isRawTun()
+            rawTunSocketName = if (rawMode) TunFdBridge.newSocketName() else null
+            wgHelper = if (rawMode) null else WireGuardHelper(appContext)
+
             startJob = scope.launch {
+                fun failStart(clearEnabled: Boolean = !isSwitching) {
+                    synchronized(startGate) {
+                        if (isActive && canRecover(generation)) finishConnectingFailed(clearEnabled)
+                    }
+                }
+
                 try {
                     isDetailedLogsEnabled = runCatching {
                         SettingsStore(appContext).detailedLogs.first()
@@ -508,7 +533,7 @@ val showBlockerWarning = MutableStateFlow(false)
                     }
 
 
-                    if (!forceStart) {
+                    if (!forceStart && !params.usesVkTeams && !SettingsStore(appContext).isWhitelist.first()) {
                         try {
                             if (!isNetworkBlocked()) {
                                 val hideWarning =
@@ -520,7 +545,7 @@ val showBlockerWarning = MutableStateFlow(false)
                                         99,
                                         true
                                     )
-                                    finishConnectingFailed(clearEnabled = true)
+                                    failStart(clearEnabled = true)
                                     showBlockerWarning.value = true
                                     android.util.Log.d("WDTT", "Network blocked, returning.")
                                     return@launch
@@ -541,29 +566,46 @@ val showBlockerWarning = MutableStateFlow(false)
                     .filter { it.isNotEmpty() }
                     .take(SettingsStore.MAX_VK_HASHES)
 
-                if (hashList.isEmpty()) {
+                val teams = params.usesVkTeams
+                if (hashList.isEmpty() && !teams) {
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
-                    finishConnectingFailed(clearEnabled = !isSwitching)
+                    failStart()
                     return@launch
                 }
                 if (params.connectionPassword.isBlank()) {
                     updateLog("password_error", "Ошибка: пароль подключения не указан", 99, true)
-                    finishConnectingFailed(clearEnabled = !isSwitching)
+                    failStart()
                     return@launch
                 }
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-                val accountMode = !params.vkAuthMode.equals("anonymous", ignoreCase = true)
-                val maxWorkers = if (accountMode) {
-                    SettingsStore.VK_ACCOUNT_MAX_WORKERS
-                } else {
-                    SettingsStore.maxAnonymousWorkers(hashCount)
+                val accountMode = params.vkAuthMode == "account"
+                val useWorkerAccounts = accountMode && SettingsStore(appContext).vkWorkerAccounts.first()
+                val workerAccounts = if (useWorkerAccounts) {
+                    withContext(Dispatchers.Main) { VkAuthWebViewManager.readyWorkerSlots() }
+                } else emptyList()
+                if (useWorkerAccounts && workerAccounts.isEmpty()) {
+                    updateLog("vk_worker_accounts", "[VK Auth] Войдите хотя бы в один аккаунт воркера в настройках VK.", 99, true)
+                    failStart()
+                    return@launch
                 }
-                val totalWorkers = params.workersPerHash.coerceIn(1, maxWorkers)
+                val maxWorkers = when {
+                    teams -> SettingsStore.TEAMS_MAX_WORKERS
+                    accountMode -> SettingsStore.VK_ACCOUNT_MAX_WORKERS
+                    else -> SettingsStore.maxAnonymousWorkers(hashCount)
+                }
+                val totalWorkers = if (useWorkerAccounts) workerAccounts.size * SettingsStore.VK_ACCOUNT_MAX_WORKERS
+                else if (teams) SettingsStore.teamsWorkers(params.workersPerHash)
+                else params.workersPerHash.coerceIn(1, maxWorkers)
 
-                val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
-
+                if (teams) {
+                    updateLog("config_info", "[VK Teams] Потоков=$totalWorkers", 1)
+                } else if (useWorkerAccounts) {
+                    updateLog("config_info", "[VK Auth] Аккаунтов=${workerAccounts.size}, потоков=$totalWorkers", 1)
+                } else {
+                    val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
+                    updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
+                }
 
                 // CRITICAL FIX: Use nativeLibraryDir with extractNativeLibs="true"
                 val binaryPath = context.applicationInfo.nativeLibraryDir + "/libclient.so"
@@ -571,27 +613,43 @@ val showBlockerWarning = MutableStateFlow(false)
 
                 if (!binaryFile.exists()) {
                     updateLog("binary_error", "Ошибка: Бинарный файл не найден", 99, true)
-                    finishConnectingFailed(clearEnabled = !isSwitching)
+                    failStart()
                     return@launch
                 }
 
                 withContext(Dispatchers.IO) {
                     ensureTransportStopped(params.port)
-                    VkCaptchaProfile.writeForGo(appContext)
+                    if (!teams) VkCaptchaProfile.writeForGo(appContext)
                 }
 
                 val cmd = mutableListOf(
                     binaryPath,
                     "-peer", params.peer,
-                    "-vk", hashList.joinToString(","),
                     "-n", totalWorkers.toString(),
                     "-listen", "127.0.0.1:${params.port}"
                 )
+                if (useWorkerAccounts) cmd.add("-vk-worker-accounts")
 
                 val androidId = android.provider.Settings.Secure.getString(
                     context.contentResolver,
                     android.provider.Settings.Secure.ANDROID_ID
                 ) ?: "unknown"
+                if (!subscriptionChecked) {
+                    val error = ControlApi.subscriptionError(
+                        PeerAddress.httpEndpoint(params.host, params.dtlsPort), params.connectionPassword, androidId,
+                    )
+                    synchronized(startGate) {
+                        if (!isActive || !canRecover(generation)) return@launch
+                        if (error != null) {
+                            updateLog("subscription_error", error, 99, true)
+                            ConnectionProgressManager.failCurrent(error)
+                            failStart(clearEnabled = true)
+                            return@launch
+                        }
+                        subscriptionChecked = true
+                    }
+                }
+
                 cmd.add("-device-id")
                 cmd.add(androidId)
 
@@ -599,27 +657,13 @@ val showBlockerWarning = MutableStateFlow(false)
                 cmd.add(params.connectionPassword)
                 logConnectionCredentialFingerprint(params)
 
-                // Captcha mode: wv или rjs
-                cmd.add("-captcha-mode")
-                cmd.add(params.captchaMode)
-
-                cmd.add("-vk-auth")
-                cmd.add(
-                    if (params.vkAuthMode.equals(
-                            "anonymous",
-                            ignoreCase = true
-                        )
-                    ) "anonymous" else "account"
-                )
-
-                if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
-                    cmd.add("-vk-anon-path")
-                    cmd.add(params.vkAnonPath)
-                    updateLog("vk_anon_path", "[КЛИЕНТ] Режим VK: ${params.vkAnonPath}", 1, false)
+                cmd.addAll(listOf("-go-dns", params.goDnsArg, "-vk-auth", params.vkAuthMode))
+                if (teams) {
+                    cmd.addAll(listOf("-teams-cache", SettingsStore.teamsCacheFile(appContext).absolutePath))
+                } else {
+                    cmd.addAll(listOf("-vk", hashList.joinToString(","), "-captcha-mode", params.captchaMode))
+                    if (!accountMode) cmd.addAll(listOf("-vk-anon-path", params.vkAnonPath))
                 }
-
-                cmd.add("-go-dns")
-                cmd.add(params.goDnsArg)
                 val goDnsDisplay = SettingsStore.goDnsDisplayFromArg(params.goDnsArg)
                 updateLog("go_dns", SettingsStore.formatGoDnsLogLine(goDnsDisplay), 1, false)
 
@@ -642,42 +686,22 @@ val showBlockerWarning = MutableStateFlow(false)
                     cmd.add(TunFdBridge.goSockPath(requireNotNull(rawTunSocketName)))
                 }
 
-                updateLog("go_dns_precheck_start", "[СЕТЬ] Проверка DNS перед запуском…", 1, false)
-                val dnsProbe = GoDnsProbe.check(params.goDnsArg)
-                if (!dnsProbe.reachable) {
-                    updateLog(
-                        "go_dns_precheck_fail",
-                        "[СЕТЬ] DNS недоступен: ${dnsProbe.statusText}",
-                        50,
-                        true
-                    )
-                    updateLog(
-                        "go_dns_tip",
-                        "[СЕТЬ] Смените DNS в ⚙️ → Сеть (Яндекс / Cloudflare / Google / DoH / Свой)",
-                        50,
-                        true
-                    )
-                } else {
-                    updateLog(
-                        "go_dns_precheck_ok",
-                        "[СЕТЬ] DNS доступен: ${dnsProbe.statusText}",
-                        1,
-                        false
-                    )
+                run {
+                    updateLog("go_dns_precheck_start", "[СЕТЬ] Проверка DNS перед запуском…", 1, false)
+                    val dnsProbe = GoDnsProbe.check(params.goDnsArg, host = if (teams) "u.myteam.vmailru.net" else "login.vk.ru")
+                    if (!dnsProbe.reachable) {
+                        updateLog("go_dns_precheck_fail", "[СЕТЬ] DNS недоступен: ${dnsProbe.statusText}", 50, true)
+                        updateLog("go_dns_tip", "[СЕТЬ] Смените DNS в ⚙️ → Сеть (Яндекс / Cloudflare / Google / DoH / Свой)", 50, true)
+                    } else {
+                        updateLog("go_dns_precheck_ok", "[СЕТЬ] DNS доступен: ${dnsProbe.statusText}", 1, false)
+                    }
                 }
-                if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
-                    ConnectionProgressManager.completeStageAndRun(
-                        ConnectionStage.DNS,
-                        ConnectionStage.WRAP
-                    )
-                } else {
-                    ConnectionProgressManager.completeStageAndRun(
-                        ConnectionStage.DNS,
-                        ConnectionStage.VK
-                    )
-                }
+                ConnectionProgressManager.completeStageAndRun(
+                    ConnectionStage.DNS,
+                    if (accountMode) ConnectionStage.VK else ConnectionStage.WRAP,
+                )
 
-                if (!params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
+                if (accountMode && !useWorkerAccounts) {
                     try {
                         stats.value = "VK: вход в звонок…"
                         updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
@@ -693,7 +717,7 @@ val showBlockerWarning = MutableStateFlow(false)
                         )
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         updateLog("start_cancelled", "Подключение отменено", 50, false)
-                        finishConnectingFailed(clearEnabled = !isSwitching)
+                        failStart()
                         throw e
                     } catch (e: Exception) {
                         val msg = e.message ?: e::class.java.simpleName
@@ -702,12 +726,11 @@ val showBlockerWarning = MutableStateFlow(false)
                             return@launch
                         }
                         ConnectionProgressManager.fail(ConnectionStage.VK, msg)
-                        finishConnectingFailed(clearEnabled = !isSwitching)
+                        failStart()
                         return@launch
                     }
                 }
                 if (!isActive) {
-                    finishConnectingFailed(clearEnabled = !isSwitching)
                     return@launch
                 }
 
@@ -719,25 +742,30 @@ val showBlockerWarning = MutableStateFlow(false)
                 val env = pb.environment()
                 env["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
 
-                val proc = pb.start()
-                val sessionId = bindProcess(proc)
-                processStartedAtMs = System.currentTimeMillis()
-                wrapAuthTimeoutCount = 0
-                lastActiveAtMs = 0L
-                lastStatsReceivedAtMs = System.currentTimeMillis()
-                isConnecting.value = false
-                markRunning(true)
-                stats.value = "Ожидание данных..."
-                if (!isSwitching) {
-                    updateLog("start_progress", "Туннель запускается…", 0, false)
+                synchronized(startGate) {
+                    if (!isActive || generation != recoveryGeneration || networkPaused || !enabled.value) {
+                        return@launch
+                    }
+                    val proc = pb.start()
+                    val sessionId = bindProcess(proc)
+                    processStartedAtMs = System.currentTimeMillis()
+                    wrapAuthTimeoutCount = 0
+                    lastActiveAtMs = 0L
+                    lastStatsReceivedAtMs = System.currentTimeMillis()
+                    isConnecting.value = true
+                    markRunning(false)
+                    stats.value = "Ожидание данных..."
+                    if (!isSwitching) {
+                        updateLog("start_progress", "Туннель запускается…", 0, false)
+                    }
+                    val pendingWorkerAuth = AtomicInteger()
+                    startLogReader(proc, sessionId, generation, workerAccounts, pendingWorkerAuth)
+                    startWatchdog(params, sessionId, pendingWorkerAuth)
                 }
-                startLogReader(proc, sessionId)
-                startWatchdog(params, sessionId)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                updateLog("start_cancelled", "Подключение отменено", 50, false)
-                finishConnectingFailed(clearEnabled = !isSwitching)
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                    if (generation != recoveryGeneration) return@launch
                     updateLog(
                         "critical_start_error",
                         "Критическая ошибка запуска: ${e.message}",
@@ -745,7 +773,7 @@ val showBlockerWarning = MutableStateFlow(false)
                         true
                     )
                     e.printStackTrace()
-                    finishConnectingFailed(clearEnabled = !isSwitching)
+                    failStart()
                 }
             }
         }
@@ -754,6 +782,7 @@ val showBlockerWarning = MutableStateFlow(false)
     private fun finishConnectingFailed(clearEnabled: Boolean = true) {
         isConnecting.value = false
         if (clearEnabled) {
+            _connectionAttemptStartedAt.value = null
             enabled.value = false
         }
         markRunning(false)
@@ -770,16 +799,27 @@ val showBlockerWarning = MutableStateFlow(false)
     }
 
     @SuppressLint("StaticFieldLeak")
-    private fun startLogReader(proc: Process, sessionId: Long) {
+    private fun startLogReader(
+        proc: Process,
+        sessionId: Long,
+        generation: Long,
+        workerAccounts: List<Int>,
+        pendingWorkerAuth: AtomicInteger,
+    ) {
         readerJob = scope.launch {
+            fun isCurrent() = canRecover(generation) && isActiveSession(sessionId, proc)
+
             val reader = proc.inputStream.bufferedReader()
             var collectingConfig = false
             val configBuilder = StringBuilder()
+            val captchaGate = Any()
+            var captchaInFlight = false
 
             try {
                 var lastResetTime = System.currentTimeMillis()
 
                 reader.forEachLine { line ->
+                    if (!isCurrent()) return@forEachLine
                     // Периодический сброс счетчиков ошибок (раз в 60 сек)
                     val now = System.currentTimeMillis()
                     if (now - lastResetTime > 60000) {
@@ -795,6 +835,17 @@ val showBlockerWarning = MutableStateFlow(false)
                     val lineTrim = msgPrefixReplaced.trim()
 
                     val isError = lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) || lineTrim.contains("FAIL", true) || lineTrim.contains("timeout", true) || lineTrim.contains("refused", true) || lineTrim.contains("FATAL_AUTH", true)
+
+                    if (lineTrim == "VK_GUEST_LINKS_UNAVAILABLE") {
+                        if (isCurrent()) {
+                            val provider = "VK"
+                            val reason = "$provider не выдал параметры TURN для гостевого входа ни по одной ссылке"
+                            if (!tryServerHashCacheFallback("vk_guest_links", reason)) {
+                                handleCriticalError("$reason. Проверьте ссылку в приватном окне браузера.")
+                            }
+                        }
+                        return@forEachLine
+                    }
 
                     // 0. FATAL AUTH — мгновенная остановка
                     if (lineTrim.contains("FATAL_AUTH")) {
@@ -864,26 +915,63 @@ val showBlockerWarning = MutableStateFlow(false)
 
                     // 0b. CAPTCHA_SOLVE — запрос от Go для WBV-режима.
                     if (lineTrim.startsWith("CAPTCHA_SOLVE|")) {
-                        val payload = lineTrim.substringAfter("CAPTCHA_SOLVE|")
-                        val parts = payload.split("|", limit = 3)
-                        when (parts.size) {
-                            3 -> {
-                                val requestMode = parts[0]
-                                val redirectUri = parts[1]
-                                val sessionToken = parts[2]
-                                scope.launch {
-                                    handleCaptchaSolve(requestMode, redirectUri, sessionToken)
+                        if (!isCurrent()) return@forEachLine
+                        val parts = lineTrim.substringAfter('|').split('|', limit = 3)
+                        val accepted = synchronized(captchaGate) {
+                            when {
+                                captchaInFlight -> false
+                                parts.size < 2 || parts.any { it.isBlank() } -> {
+                                    writeCaptchaResult(proc, sessionId, "error:invalid CAPTCHA_SOLVE format")
+                                    false
+                                }
+                                else -> {
+                                    captchaInFlight = true
+                                    true
                                 }
                             }
-                            2 -> {
-                                val redirectUri = parts[0]
-                                val sessionToken = parts[1]
-                                scope.launch {
-                                    handleCaptchaSolve("selected", redirectUri, sessionToken)
+                        }
+                        if (accepted) {
+                            val mode = if (parts.size == 3) parts.first() else "selected"
+                            launch {
+                                var reply: CaptchaReply? = null
+                                try {
+                                    if (isCurrent()) {
+                                        reply = handleCaptchaSolve(proc, mode, parts[parts.lastIndex - 1], parts.last())
+                                    }
+                                } finally {
+                                    synchronized(captchaGate) {
+                                        try {
+                                            reply?.let { writeCaptchaResult(proc, sessionId, it.value) }
+                                        } finally {
+                                            captchaInFlight = false
+                                        }
+                                    }
+                                }
+                                if (reply?.stopTunnel == true && isCurrent()) {
+                                    stop(force = true)
                                 }
                             }
-                            else -> {
-                                writeCaptchaResult("error:invalid CAPTCHA_SOLVE format")
+                        }
+                        return@forEachLine
+                    }
+
+                    if (lineTrim == "VK_WORKER_AUTH_UNAVAILABLE" && isCurrent()) {
+                        val reason = "Аккаунты VK не получили параметры TURN. Проверьте вход в звонок и приглашение."
+                        ConnectionProgressManager.fail(ConnectionStage.VK, reason)
+                        handleCriticalError(reason)
+                        return@forEachLine
+                    }
+                    if (lineTrim.startsWith("VK_WORKER_AUTH_REQUIRED|")) {
+                        val request = lineTrim.substringAfter('|').split('|', limit = 3)
+                        if (request.size == 3 && request[0].toULongOrNull() != null) {
+                            val slot = request[1].toIntOrNull()?.let { workerAccounts.getOrNull(it - 1) }
+                            launch {
+                                pendingWorkerAuth.incrementAndGet()
+                                try {
+                                    handleVkWorkerAuth(proc, sessionId, request[0], slot, request[2])
+                                } finally {
+                                    pendingWorkerAuth.decrementAndGet()
+                                }
                             }
                         }
                         return@forEachLine
@@ -925,7 +1013,8 @@ val showBlockerWarning = MutableStateFlow(false)
                                     return@forEachLine
                                 }
                             }
-                            lineTrim.contains("9000") || lineTrim.contains("Call not found", true) -> {
+                            activeWorkers.value == 0 &&
+                                (lineTrim.contains("9000") || lineTrim.contains("Call not found", true)) -> {
                                 currentHashErrorCount++
                                 // Нужно больше попыток, так как 1 воркер может спамить
                                 if (currentHashErrorCount >= 10) {
@@ -1059,11 +1148,15 @@ val showBlockerWarning = MutableStateFlow(false)
                             val text = lineTrim.substringAfter("[WRAP]").trim()
                             if (ConnectionProgressManager.state.value.lifecycle == ConnectionLifecycle.CONNECTING) {
                                 val currentStage = ConnectionProgressManager.state.value.currentStage
-                                if (currentStage == ConnectionStage.DNS || currentStage == ConnectionStage.VK) {
+                                if (currentStage == ConnectionStage.DNS || (currentStage == ConnectionStage.VK && workerAccounts.isEmpty())) {
                                     ConnectionProgressManager.runStage(ConnectionStage.WRAP)
                                 }
                             }
                             updateLog("wrap_status", "[WRAP] $text", 1, false)
+                        }
+                        lineTrim.contains("[VK Teams]") -> {
+                            val text = lineTrim.substringAfter("[VK Teams]").trim()
+                            updateLog("vk_teams", "[VK Teams] $text", 1, text.startsWith("Не вышло"))
                         }
                         lineTrim.contains("[TURN]") -> {
                             val text = lineTrim.substringAfter("[TURN]").trim()
@@ -1174,7 +1267,8 @@ val showBlockerWarning = MutableStateFlow(false)
                             val isRawConfig = currentParams?.transportMode?.resolveForRuntime()?.isRawTun() == true &&
                                 configStr.lines().any { it.contains("IP =", ignoreCase = false) }
                             
-                            scope.launch(Dispatchers.Main) {
+                            launch(Dispatchers.Main) {
+                                if (!isCurrent()) return@launch
                                 try {
                                     ConnectionProgressManager.runStage(
                                         ConnectionStage.VPN,
@@ -1201,6 +1295,10 @@ val showBlockerWarning = MutableStateFlow(false)
                                     } else {
                                         wgHelper?.startTunnel(configStr)
                                     }
+                                    if (!isCurrent()) return@launch
+                                    isConnecting.value = false
+                                    markRunning(true)
+                                    _connectionAttemptStartedAt.value = null
                                     ConnectionProgressManager.completeStage(ConnectionStage.VPN)
                                     ConnectionProgressManager.markConnected()
                                     if (currentParams?.usingServerHashFallback == true) {
@@ -1215,11 +1313,15 @@ val showBlockerWarning = MutableStateFlow(false)
                                     finishRecoverySession(
                                         success = true,
                                     )
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
+                                    if (!isCurrent()) return@launch
                                     ConnectionProgressManager.fail(
                                         ConnectionStage.VPN,
                                         e.readableMessage()
                                     )
+                                    isConnecting.value = false
                                     updateLog("tun_start_error", "Ошибка запуска TUN: ${e.readableMessage()}", 99, true)
                                     finishRecoverySession(
                                         success = false,
@@ -1242,14 +1344,15 @@ val showBlockerWarning = MutableStateFlow(false)
                     }
                 }
             } catch (e: Exception) {
-                if (!isExpectedReaderFailure(sessionId, e)) {
+                if (isCurrent() && !isExpectedReaderFailure(sessionId, e)) {
                     updateLog("sys_error", "Процесс остановлен: ${e.message}", -1, true)
                 }
             } finally {
+                coroutineContext.cancelChildren()
                 // Если процесс умер сам, ловим код выхода
                 try {
                     val exitCode = proc.exitValue()
-                    if (exitCode != 0 && !isExpectedStop(sessionId)) {
+                    if (exitCode != 0 && isCurrent() && !isExpectedStop(sessionId)) {
                         updateLog("sys_exit", "Процесс крашнулся с кодом $exitCode", 99, true)
                     }
                 } catch (_: IllegalThreadStateException) {
@@ -1257,16 +1360,18 @@ val showBlockerWarning = MutableStateFlow(false)
                         proc.destroy()
                     }
                 }
-                if (isActiveSession(sessionId, proc) &&
+                if (isCurrent() &&
                     ConnectionProgressManager.state.value.lifecycle == ConnectionLifecycle.CONNECTING
                 ) {
                     ConnectionProgressManager.failCurrent("Подключение прервано")
                 }
-                if (isActiveSession(sessionId, proc)) {
+                if (isCurrent()) {
                     markRunning(false)
                     activeWorkers.value = 0
                 }
-                clearSessionIfCurrent(sessionId, proc)
+                if (isExpectedStop(sessionId) || !enabled.value) {
+                    clearSessionIfCurrent(sessionId, proc)
+                }
             }
         }
     }
@@ -1300,13 +1405,13 @@ val showBlockerWarning = MutableStateFlow(false)
 
     private fun handleCriticalError(message: String) {
         updateLog("circuit_breaker", "[СТОП] $message", -1, true)
-        stop()
+        stop(force = true)
     }
 
     private fun tryServerHashCacheFallback(reason: String, detail: String? = null): Boolean {
         val params = currentParams ?: return false
         val context = lastContext?.get() ?: return false
-        if (params.vkHashSource != SettingsStore.VK_HASH_SOURCE_SERVER) return false
+        if (!SettingsStore.isServerCallSource(params.vkHashSource)) return false
 
         if (params.usingServerHashFallback) {
             updateLog(
@@ -1346,11 +1451,11 @@ val showBlockerWarning = MutableStateFlow(false)
         activeHashIndex = 0
         updateLog(
             "vkhash_server_fallback_start",
-            "[VKHASH] SERVER hash не сработали, выполняется fallback",
+            "Серверные приглашения не сработали. Пробуем предыдущий список.",
             50,
             true
         )
-        stats.value = "Повторное подключение через SERVER cache…"
+        stats.value = "Повторное подключение через сохранённый список…"
         isConnecting.value = true
         android.util.Log.w(
             "VKHASH",
@@ -1368,7 +1473,7 @@ val showBlockerWarning = MutableStateFlow(false)
         currentHashErrorCount = 0
         forceRegenerateUA = true // Перегенерируем UA при следующих ошибках
 
-        if (params.secondaryVkHash.isNotEmpty() && activeHashIndex == 0) {
+        if (!params.usesVkTeams && params.secondaryVkHash.isNotEmpty() && activeHashIndex == 0) {
             updateLog("hash_switch", "Основной хеш мертв. Переключение на запасной...", 50, true)
             activeHashIndex = 1
             stopOnlyProcess()
@@ -1385,9 +1490,11 @@ val showBlockerWarning = MutableStateFlow(false)
     // ==================== WATCHDOG ====================
     // Проверяет, жив ли Go-процесс. Если умер — перезапускает.
     // Если процесс жив, но 0 воркеров уже 30 сек — тоже перезапуск (зомби).
-    private fun startWatchdog(params: TunnelParams, sessionId: Long) {
+    private fun startWatchdog(params: TunnelParams, sessionId: Long, pendingWorkerAuth: AtomicInteger) {
+        val noWorkersTimeout = 90_000L
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
+            val startupAtMs = android.os.SystemClock.elapsedRealtime()
             var zeroWorkersSince = 0L
             delay(10_000) // Даём 10 сек на старт
             while (isActive && enabled.value && isActiveSession(sessionId)) {
@@ -1406,9 +1513,19 @@ val showBlockerWarning = MutableStateFlow(false)
                     return@launch // startWatchdog будет перезапущен из start()
                 }
 
+                if (!running.value && android.os.SystemClock.elapsedRealtime() - startupAtMs > 120_000L &&
+                    pendingWorkerAuth.get() == 0 && !ManlCaptchaWebViewManager.isCaptchaPending
+                ) {
+                    updateLog("vpn_start_timeout", "Не удалось запустить VPN за 120 с. Переподключение…", 50, true)
+                    reconnectAll("тайм-аут запуска VPN")
+                    return@launch
+                }
+
                 // Детекция зомби: процесс жив, но 0 воркеров
                 val workers = activeWorkers.value
-                if (workers <= 0) {
+                if (pendingWorkerAuth.get() > 0) {
+                    zeroWorkersSince = 0L
+                } else if (workers <= 0) {
                     if (zeroWorkersSince == 0L) {
                         zeroWorkersSince = System.currentTimeMillis()
                     } else if (
@@ -1423,8 +1540,8 @@ val showBlockerWarning = MutableStateFlow(false)
                                 "Воркеры остановлены."
                         )
                         return@launch
-                    } else if (System.currentTimeMillis() - zeroWorkersSince > 90_000 && !ManlCaptchaWebViewManager.isCaptchaPending) {
-                        updateLog("watchdog", "⚠ Зомби-процесс (0 воркеров 90с). Перезапуск...", 50, true)
+                    } else if (System.currentTimeMillis() - zeroWorkersSince > noWorkersTimeout && !ManlCaptchaWebViewManager.isCaptchaPending) {
+                        updateLog("watchdog", "⚠ Нет активных потоков ${noWorkersTimeout / 1000}с. Перезапуск…", 50, true)
                         forceRegenerateUA = true
                         reconnectAll("зомби-процесс")
                         return@launch
@@ -1463,77 +1580,96 @@ val showBlockerWarning = MutableStateFlow(false)
         details: String? = null,
         stabilizationDelayMs: Long = DEFAULT_RECOVERY_STABILIZATION_MS,
     ) {
-        reconnectAll(reason, details, stabilizationDelayMs)
+        val generation = synchronized(startGate) {
+            if (!enabled.value || currentParams == null) return
+            networkPaused = false
+            ++recoveryGeneration
+        }
+        reconnect(RecoveryTrigger(reason, details, stabilizationDelayMs), generation, networkChange = true)
     }
 
     fun reconnectAll(reason: String) {
         reconnectAll(reason, null, 0L)
     }
 
-    fun reconnectAll(
-        reason: String,
-        details: String? = null,
-        stabilizationDelayMs: Long = 0L,
-    ) {
-        reconnectAll(RecoveryTrigger(reason, details, stabilizationDelayMs))
+    fun reconnectAll(reason: String, details: String?, stabilizationDelayMs: Long = 0L) {
+        reconnect(RecoveryTrigger(reason, details, stabilizationDelayMs), recoveryGeneration, networkChange = false)
     }
 
-    private fun reconnectAll(trigger: RecoveryTrigger) {
-        val baseParams = currentParams ?: return
-        val context = lastContext?.get() ?: return
-        if (!enabled.value) return
-
+    private fun reconnect(trigger: RecoveryTrigger, generation: Long, networkChange: Boolean) {
+        if (!canRecover(generation)) return
+        val sourceSession = activeSessionId
         scope.launch {
+            if (!networkChange && lastReconnectAtMs != 0L) {
+                val remaining = MIN_RECONNECT_INTERVAL_MS - (SystemClock.elapsedRealtime() - lastReconnectAtMs)
+                if (remaining > 0) delay(remaining)
+            }
             reconnectMutex.withLock {
-                val now = System.currentTimeMillis()
-                if (now - lastReconnectAtMs < MIN_RECONNECT_INTERVAL_MS) return@launch
-                lastReconnectAtMs = now
+                if (!canRecover(generation) || (!networkChange && activeSessionId != sourceSession)) return@withLock
+                val baseParams = currentParams ?: return@withLock
+                val context = lastContext?.get() ?: return@withLock
+                lastReconnectAtMs = SystemClock.elapsedRealtime()
 
-                val recoverySession = beginRecoverySession(trigger)
+                val session = beginRecoverySession(trigger)
                 isReconnecting.value = true
                 try {
                     if (trigger.stabilizationDelayMs > 0L) {
-                        recoveryLog(
-                            recoverySession,
-                            "wait",
-                            "⏳ Ожидание стабилизации сети",
-                        )
+                        recoveryLog(session, "wait", "⏳ Ожидание стабилизации сети")
                         delay(trigger.stabilizationDelayMs)
                     }
-                    recoveryLog(
-                        recoverySession,
-                        "restart",
-                        "🛡 Перезапуск TUN",
-                    )
+                    if (!canRecover(generation)) return@withLock
+                    recoveryLog(session, "restart", "🛡 Перезапуск TUN")
+                    startJob?.cancelAndJoin()
+                    if (!canRecover(generation)) return@withLock
                     val params = refreshTransportSnapshot(baseParams, context)
-                    withContext(Dispatchers.IO) {
-                        ensureTransportStopped(params.port)
-                    }
+                    ensureTransportStopped(baseParams.port)
+                    if (!canRecover(generation)) return@withLock
                     withContext(Dispatchers.Main) {
-                        if (config.value != null) {
+                        if (canRecover(generation) && config.value != null) {
                             wgHelper?.reloadTunnel()
                         }
                     }
-                    if (enabled.value) {
-                        start(context, params, isSwitching = true)
+                    synchronized(startGate) {
+                        if (canRecover(generation)) start(context, params, isSwitching = true)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    finishRecoverySession(
-                        success = false,
-                        detail = e.message ?: e::class.java.simpleName,
-                    )
+                    if (canRecover(generation)) {
+                        finishRecoverySession(success = false, detail = e.message ?: e::class.java.simpleName)
+                    }
                 } finally {
-                    isReconnecting.value = false
+                    if (!canRecover(generation) && activeRecoverySession === session) {
+                        cancelRecoverySession("состояние сети изменилось")
+                    }
+                    isReconnecting.value = networkPaused && enabled.value
                 }
             }
         }
     }
 
+    private fun canRecover(generation: Long): Boolean =
+        enabled.value && !networkPaused && recoveryGeneration == generation
+
     fun pause() {
-        if (!enabled.value) return
-        killProcess()
-        markRunning(false)
-        activeWorkers.value = 0
+        val generation = synchronized(startGate) {
+            if (!enabled.value || currentParams == null || networkPaused) return
+            networkPaused = true
+            isReconnecting.value = true
+            isConnecting.value = true
+            markRunning(false)
+            activeWorkers.value = 0
+            stats.value = "Ожидание сети..."
+            ++recoveryGeneration
+        }
+        scope.launch {
+            reconnectMutex.withLock {
+                if (!enabled.value || !networkPaused || recoveryGeneration != generation) return@withLock
+                startJob?.cancelAndJoin()
+                if (!enabled.value || !networkPaused || recoveryGeneration != generation) return@withLock
+                stopTransportProcess()
+            }
+        }
     }
 
     fun resume(
@@ -1541,53 +1677,15 @@ val showBlockerWarning = MutableStateFlow(false)
         details: String? = null,
         stabilizationDelayMs: Long = DEFAULT_RECOVERY_STABILIZATION_MS,
     ) {
-        val resumeCtx = lastContext?.get()
-        val baseParams = currentParams
-        if (enabled.value && baseParams != null && resumeCtx != null) {
-            scope.launch {
-                val recoverySession = beginRecoverySession(
-                    RecoveryTrigger(reason, details, stabilizationDelayMs)
-                )
-                isReconnecting.value = true
-                try {
-                    if (stabilizationDelayMs > 0L) {
-                        recoveryLog(
-                            recoverySession,
-                            "wait",
-                            "⏳ Ожидание стабилизации сети",
-                        )
-                        delay(stabilizationDelayMs)
-                    }
-                    recoveryLog(
-                        recoverySession,
-                        "restart",
-                        "🛡 Перезапуск TUN",
-                    )
-                    val params = refreshTransportSnapshot(baseParams, resumeCtx)
-                    withContext(Dispatchers.Main) {
-                        if (config.value != null) {
-                            wgHelper?.reloadTunnel()
-                        }
-                    }
-                    start(resumeCtx, params, isSwitching = true)
-                } catch (e: Exception) {
-                    finishRecoverySession(
-                        success = false,
-                        detail = e.message ?: e::class.java.simpleName,
-                    )
-                } finally {
-                    isReconnecting.value = false
-                }
-            }
-        }
+        restartTransport(reason, details, stabilizationDelayMs)
     }
 
-    private fun killProcess() {
+    private fun killProcess(stopRaw: Boolean = true) {
         watchdogJob?.cancel()
         readerJob?.cancel()
         markExpectedStopForActiveSession()
         val rawCtx = lastContext?.get()
-        if (currentParams?.rawTunEnabled == true && rawCtx != null) {
+        if (stopRaw && currentParams?.rawTunEnabled == true && rawCtx != null) {
             scope.launch(Dispatchers.IO) {
                 runCatching { RawTunEngine.stop(rawCtx) }
             }
@@ -1660,8 +1758,15 @@ val showBlockerWarning = MutableStateFlow(false)
         )
     }
 
+    private suspend fun stopTransportProcess() {
+        killProcess(stopRaw = false)
+        if (currentParams?.rawTunEnabled == true) {
+            lastContext?.get()?.let { RawTunEngine.stop(it) }
+        }
+    }
+
     private suspend fun ensureTransportStopped(port: Int) {
-        killProcess()
+        stopTransportProcess()
         waitForUdpPortFree(port)
     }
 
@@ -1695,16 +1800,24 @@ val showBlockerWarning = MutableStateFlow(false)
         updateLog("internal_${message.hashCode()}", message, 50, false)
     }
 
-    fun stop(force: Boolean = false) {
-        if (!force && isConnecting.value && !running.value) {
-            val age = System.currentTimeMillis() - connectingStartedAtMs
-            if (age in 0 until CONNECT_STOP_GRACE_MS) {
+    fun stop(force: Boolean = false, showDisconnecting: Boolean = true) {
+        if (!force && !networkPaused && isConnecting.value && !running.value) {
+            val age = _connectionAttemptStartedAt.value?.let { SystemClock.elapsedRealtime() - it }
+            if (age != null && age in 0 until CONNECT_STOP_GRACE_MS) {
                 android.util.Log.w("WDTT", "Ignoring STOP during connect grace (${age}ms)")
                 return
             }
         }
-        ConnectionProgressManager.markDisconnecting()
-        enabled.value = false
+        if (showDisconnecting) {
+            ConnectionProgressManager.markDisconnecting(showWhileIdle = enabled.value || isConnecting.value)
+        }
+        synchronized(startGate) {
+            enabled.value = false
+            _connectionAttemptStartedAt.value = null
+            networkPaused = false
+            recoveryGeneration++
+            isReconnecting.value = false
+        }
         cancelRecoverySession("туннель выключен вручную")
         saveRemainingTraffic()
         startJob?.cancel()
@@ -1730,13 +1843,18 @@ val showBlockerWarning = MutableStateFlow(false)
         isConnecting.value = false
         activeWorkers.value = 0
         currentParams = null
-        ManlCaptchaWebViewManager.cancelCaptcha()
     }
 
     // Suspend-версия: гарантирует что процесс мёртв и UDP-порт свободен
     suspend fun stopAndWait() {
         ConnectionProgressManager.markDisconnecting()
-        enabled.value = false
+        synchronized(startGate) {
+            enabled.value = false
+            _connectionAttemptStartedAt.value = null
+            networkPaused = false
+            recoveryGeneration++
+            isReconnecting.value = false
+        }
         cancelRecoverySession("туннель выключен вручную")
         saveRemainingTraffic()
         startJob?.cancel()
@@ -1761,15 +1879,16 @@ val showBlockerWarning = MutableStateFlow(false)
             isConnecting.value = false
             activeWorkers.value = 0
             currentParams = null
-            ManlCaptchaWebViewManager.cancelCaptcha()
         }
     }
 
     fun reloadWireGuard() {
-        if (running.value) {
-            scope.launch {
-                wgHelper?.reloadTunnel()
-            }
+        val params = currentParams ?: return
+        if (!enabled.value || !running.value) return
+        if (params.rawTunEnabled) {
+            reconnectAll("изменился список приложений VPN")
+        } else {
+            scope.launch { wgHelper?.reloadTunnel() }
         }
     }
 
@@ -1780,56 +1899,56 @@ val showBlockerWarning = MutableStateFlow(false)
      * auto: одна короткая скрытая попытка для Go-оркестратора.
      * manual: сразу видимый WebView.
      * selected: старое поведение из UI, когда пользователь сам выбрал режим.
-     * Результат ВСЕГДА отправляется обратно в Go через writeCaptchaResult.
+     * Результат записывает читатель той сессии, которая запросила проверку.
      */
-    private suspend fun handleCaptchaSolve(requestMode: String, redirectUri: String, sessionToken: String) {
-        val ctx = lastContext?.get() ?: run {
-            writeCaptchaResult("error:context is null")
-            return
-        }
+    private suspend fun handleCaptchaSolve(proc: Process, requestMode: String, redirectUri: String, sessionToken: String): CaptchaReply {
+        val ctx = lastContext?.get() ?: return CaptchaReply("error:context is null")
         val mode = requestMode.lowercase()
 
-        try {
-            if (mode == "manual") {
-                VkWebViewCookies.clearCaptchaCookies()
-            }
+        return try {
             val token = when (mode) {
                 "auto" -> solveSingleAutoWebViewCaptcha(redirectUri, sessionToken)
-                "manual" -> {
-                    updateLog("captcha_wv_step_1", "[КАПЧА WBV] Создание ручного WebView...", 5, false)
-                    ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
-                }
+                "manual" -> solveManualCaptcha(ctx, redirectUri, proc)
                 else -> {
                     if (currentCaptchaSolveMethod == "auto") {
-                        solveAutoWebViewCaptcha(ctx, redirectUri, sessionToken)
+                        solveAutoWebViewCaptcha(ctx, redirectUri, sessionToken, proc)
                     } else {
-                        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Создание ручного WebView...", 5, false)
-                        ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
+                        solveManualCaptcha(ctx, redirectUri, proc)
                     }
                 }
             }
             updateLog("captcha_wv_step_4", "[КАПЧА WBV] Капча решена ✓", 5, false)
-            writeCaptchaResult(token)
+            CaptchaReply(token)
+        } catch (e: ManualCaptchaFailure) {
+            updateLog("captcha_wv_err", "[КАПЧА WBV] ${e.reason.message}", 5, e.reason != ManualCaptchaEnd.USER_CANCELLED)
+            CaptchaReply("error:${e.reason.protocolError}", stopTunnel = e.reason == ManualCaptchaEnd.USER_CANCELLED)
         } catch (e: IllegalStateException) {
             val errorMsg = e.message ?: "WV state error"
             updateLog("captcha_wv_err", "[КАПЧА WBV] $errorMsg", 5, true)
-            writeCaptchaResult("error:$errorMsg")
+            CaptchaReply("error:$errorMsg")
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
             updateLog("captcha_wv_err", "[КАПЧА WBV] Таймаут WebView", 5, true)
-            writeCaptchaResult("error:timeout")
+            CaptchaReply("error:timeout")
         } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
             updateLog("captcha_wv_err", "[КАПЧА WBV] Отменено", 5, true)
-            writeCaptchaResult("error:cancelled")
+            CaptchaReply("error:cancelled")
         } catch (e: Exception) {
             val errorMsg = e.message ?: "${e::class.simpleName}"
             if (errorMsg != "tunnel stopped") {
                 updateLog("captcha_wv_err", "[КАПЧА WBV] Ошибка — $errorMsg", 5, true)
             }
-            writeCaptchaResult("error:$errorMsg")
+            CaptchaReply("error:$errorMsg")
         }
+    }
 
-        // WebView уничтожен в finally блоке соответствующего менеджера.
-        updateLog("captcha_wv_step_6", "[КАПЧА WBV] WebView уничтожен", 5, false)
+    private suspend fun solveManualCaptcha(context: Context, redirectUri: String, proc: Process): String {
+        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Ожидание ручной проверки VK", 5, false)
+        return when (val result = ManlCaptchaWebViewManager.solveCaptcha(context, redirectUri, proc)) {
+            is ManualCaptchaResult.Success -> result.token
+            is ManualCaptchaResult.Failure -> throw ManualCaptchaFailure(result.reason)
+        }
     }
 
     private suspend fun solveSingleAutoWebViewCaptcha(
@@ -1845,7 +1964,8 @@ val showBlockerWarning = MutableStateFlow(false)
     private suspend fun solveAutoWebViewCaptcha(
         ctx: Context,
         redirectUri: String,
-        sessionToken: String
+        sessionToken: String,
+        proc: Process,
     ): String {
         for (attempt in 1..2) {
             updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка $attempt/2...", 5, false)
@@ -1857,31 +1977,57 @@ val showBlockerWarning = MutableStateFlow(false)
                 updateLog("captcha_wv_timeout_$attempt", "[КАПЧА WBV] Авто таймаут 10с ($attempt/2)", 5, attempt == 2)
                 if (attempt == 2) {
                     updateLog("captcha_wv_fallback", "[КАПЧА WBV] 2 таймаута авто, открыт ручной WebView", 5, false)
-                    return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
+                    return solveManualCaptcha(ctx, redirectUri, proc)
                 }
             } catch (e: IllegalStateException) {
                 if (e.message == CaptchaWebViewManager.ERROR_SLIDER_DETECTED) {
                     updateLog("captcha_wv_fallback", "[КАПЧА WBV] Обнаружен слайдер, открыт ручной WebView", 5, false)
-                    return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
+                    return solveManualCaptcha(ctx, redirectUri, proc)
                 }
                 throw e
             }
         }
-        return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
+        return solveManualCaptcha(ctx, redirectUri, proc)
     }
 
     /**
      * Записывает результат решения капчи в stdin Go-процесса.
      */
-    private fun writeCaptchaResult(result: String) {
-        val proc = process
-        if (proc == null || !proc.isAlive) return
+    private fun writeCaptchaResult(proc: Process, sessionId: Long, result: String) {
+        if (!isActiveSession(sessionId, proc) || !proc.isAlive) return
         try {
-            val line = "CAPTCHA_RESULT|$result\n"
+            val line = "CAPTCHA_RESULT|${result.replace('\r', ' ').replace('\n', ' ')}\n"
             proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
             proc.outputStream.flush()
         } catch (e: Exception) {
             updateLog("captcha_write_err", "[КАПЧА] Ошибка записи: ${e.message}", 200, true)
+        }
+    }
+
+    private suspend fun handleVkWorkerAuth(proc: Process, sessionId: Long, request: String, slot: Int?, hash: String) {
+        if (!isActiveSession(sessionId, proc)) return
+        val ctx = lastContext?.get()
+        val encoded = if (ctx != null && slot != null) {
+            try {
+                val credentials = VkAuthWebViewManager.authenticateWorker(ctx, hash, slot).getOrThrow()
+                if (ConnectionProgressManager.state.value.currentStage == ConnectionStage.VK) {
+                    ConnectionProgressManager.completeStageAndRun(ConnectionStage.VK, ConnectionStage.WRAP)
+                }
+                updateLog("vk_worker_$slot", "[VK Auth] Аккаунт $slot вошёл в звонок", 5, false)
+                VkAuthWebViewManager.encodeTurnCreds(credentials)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                updateLog("vk_worker_$slot", "[VK Auth] Аккаунт $slot не вошёл в звонок. Проверьте сессию VK и ссылку.", 99, true)
+                "error"
+            }
+        } else "error"
+        if (!isActiveSession(sessionId, proc) || !proc.isAlive) return
+        try {
+            proc.outputStream.write("VK_WORKER_TURN_RESULT|$request|$encoded\n".toByteArray(Charsets.UTF_8))
+            proc.outputStream.flush()
+        } catch (_: java.io.IOException) {
+            updateLog("vk_auth_write_err", "[VK Auth] Не удалось передать параметры TURN воркеру", 99, true)
         }
     }
 
@@ -2008,6 +2154,12 @@ data class TunnelParams(
     val obfsMode: String = "audio", // "audio" or "video"
     val detailedLogs: Boolean = false,
 ) {
+    internal val canStart: Boolean
+        get() = peer.isNotBlank() && connectionPassword.isNotBlank() && (usesVkTeams || vkHashes.isNotBlank())
+
+    internal val usesVkTeams: Boolean
+        get() = vkAuthMode == SettingsStore.VK_AUTH_TEAMS
+
     val directEnabled: Boolean
         get() = transportMode.resolveForRuntime().isDirect()
 

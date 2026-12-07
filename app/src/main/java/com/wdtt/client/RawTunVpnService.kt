@@ -192,11 +192,9 @@ class RawTunVpnService : VpnService() {
             return
         }
         val store = SettingsStore(applicationContext)
-        val (packages, isWhitelist) = runBlocking(Dispatchers.IO) {
+        val (isWhitelist, packages) = runBlocking(Dispatchers.IO) {
             store.migrateLegacyWhitelistMode()
-            val saved = store.excludedApps.first()
-            val white = store.isWhitelist.first()
-            saved to white
+            store.splitTunnelSelection.first()
         }
         val userSelected = packages.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         val transport = setOf(
@@ -209,20 +207,9 @@ class RawTunVpnService : VpnService() {
         if (isWhitelist) {
             val installed = userSelected.filter { it !in transport && isInstalled(it) }
             diag("Whitelist mode: installed selected apps = $installed")
-            if (installed.isEmpty()) {
-                Log.w(TAG, "whitelist empty — excluding only transport packages")
-                diag("Whitelist empty — excluding only transport packages (fail-open: full traffic will tunnel)", isError = true)
-                for (pkg in transport) {
-                    if (isInstalled(pkg)) {
-                        val r = runCatching { builder.addDisallowedApplication(pkg) }
-                        if (r.isFailure) diag("addDisallowedApplication($pkg) FAILED: ${r.exceptionOrNull()}", isError = true)
-                    }
-                }
-            } else {
-                for (pkg in installed) {
-                    val r = runCatching { builder.addAllowedApplication(pkg) }
-                    if (r.isFailure) diag("addAllowedApplication($pkg) FAILED: ${r.exceptionOrNull()}", isError = true)
-                }
+            check(installed.isNotEmpty()) { "В режиме БС выберите хотя бы одно установленное приложение" }
+            for (pkg in installed) {
+                builder.addAllowedApplication(pkg)
             }
         } else {
             for (pkg in transport + userSelected) {

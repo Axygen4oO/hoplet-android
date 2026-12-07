@@ -159,6 +159,9 @@ func getStreamCache(streamID int) *StreamCredentialsCache {
 
 func (c *StreamCredentialsCache) invalidate(streamID int) {
 	c.mutex.Lock()
+	if getVkAuthMode() == vkAuthModeTeams {
+		dropTeamsStored(getCacheID(streamID))
+	}
 	c.creds = TurnCredentials{}
 	c.mutex.Unlock()
 
@@ -231,9 +234,13 @@ func vkDelayRandom(minMs, maxMs int) {
 func getVkCredsCached(ctx context.Context, link string, streamID int) (string, string, []string, error) {
 	cache := getStreamCache(streamID)
 	cacheID := getCacheID(streamID)
+	reuseMargin := time.Duration(0)
+	if getVkAuthMode() == vkAuthModeTeams {
+		reuseMargin = teamsReuseMinLeft
+	}
 
 	cache.mutex.RLock()
-	if cache.creds.Link == link && time.Now().Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
+	if cache.creds.Link == link && time.Now().Add(reuseMargin).Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
 		expires := time.Until(cache.creds.ExpiresAt)
 		u, p := cache.creds.Username, cache.creds.Password
 		addr := cache.creds.ServerAddrs[streamID%len(cache.creds.ServerAddrs)]
@@ -248,8 +255,18 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 	defer cache.mutex.Unlock()
 
 	// Double-check inside lock
-	if cache.creds.Link == link && time.Now().Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
+	if cache.creds.Link == link && time.Now().Add(reuseMargin).Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
+	}
+
+	if getVkAuthMode() == vkAuthModeTeams {
+		creds, err := fetchTeamsCredentials(ctx, link, streamID)
+		if err != nil {
+			return "", "", nil, err
+		}
+		creds.Link = link
+		cache.creds = creds
+		return creds.Username, creds.Password, cloneStringSlice(creds.ServerAddrs), nil
 	}
 
 	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)

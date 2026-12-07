@@ -2,6 +2,7 @@ package com.wdtt.client
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -28,13 +29,13 @@ object ServerVkHashes {
         val errorMessage: String? = null,
     ) {
         val isSuccess: Boolean
-            get() = failureType == null && hashes.isNotEmpty()
+            get() = failureType == null
     }
 
-    suspend fun load(server: String, token: String): LoadResult =
+    suspend fun load(server: String, token: String, allowEmpty: Boolean = false): LoadResult =
         withContext(Dispatchers.IO) {
             var conn: HttpURLConnection? = null
-            val requestUrl = "http://$server/api/vkhashes"
+            val requestUrl = "https://$server/api/vkhashes"
             val hasBearer = token.isNotBlank()
 
             fun failure(type: FailureType, reason: String): LoadResult {
@@ -54,7 +55,7 @@ object ServerVkHashes {
                     "ServerVkHashes.load start: url=$requestUrl, host=${url.host}, port=${url.port}, hasAuthorizationBearer=$hasBearer"
                 )
 
-                conn = url.openConnection() as HttpURLConnection
+                conn = ControlApi.open(server, "/api/vkhashes")
                 conn.requestMethod = "GET"
                 conn.connectTimeout = 5000
                 conn.readTimeout = 5000
@@ -71,7 +72,18 @@ object ServerVkHashes {
                     "ServerVkHashes.load executing request: method=${conn.requestMethod}, connectTimeout=${conn.connectTimeout}, readTimeout=${conn.readTimeout}"
                 )
 
-                val responseCode = conn.responseCode
+                val responseCode = try {
+                    conn.responseCode
+                } catch (error: javax.net.ssl.SSLException) {
+                    if (hasBearer) throw error
+                    conn.disconnect()
+                    conn = (URL("http://$server/api/vkhashes").openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 2500
+                        readTimeout = 5000
+                    }
+                    conn.responseCode
+                }
                 val responseMessage = conn.responseMessage.orEmpty()
                 val responseText = try {
                     val responseStream = if (responseCode in 200..299) {
@@ -120,21 +132,18 @@ object ServerVkHashes {
                     )
                 }
                 val arr = json.optJSONArray("hashes")
-                if (arr == null) {
+                if (arr == null && !(allowEmpty && json.has("hashes") && json.isNull("hashes"))) {
                     return@withContext failure(
                         FailureType.INVALID_RESPONSE,
                         "JSON does not contain hashes array, body=$responseText"
                     )
                 }
 
-                val parsedHashes = buildList {
-                    for (i in 0 until arr.length()) {
-                        val h = arr.getString(i).trim()
-                        if (h.isNotEmpty()) add(h)
-                    }
-                }
+                val parsedHashes = arr?.let { hashes ->
+                    (0 until hashes.length()).map { hashes.getString(it).trim() }.filter { it.isNotEmpty() }
+                }.orEmpty()
                 android.util.Log.d(TAG, "ServerVkHashes.load parsed hashes: count=${parsedHashes.size}, hashes=$parsedHashes")
-                if (parsedHashes.isEmpty()) {
+                if (parsedHashes.isEmpty() && !allowEmpty) {
                     return@withContext failure(
                         FailureType.INVALID_RESPONSE,
                         "JSON hashes array parsed successfully but produced an empty list"
@@ -163,6 +172,44 @@ object ServerVkHashes {
             } finally {
                 android.util.Log.d(TAG, "ServerVkHashes.load disconnect: url=$requestUrl")
                 conn?.disconnect()
+            }
+        }
+
+    suspend fun update(server: String, token: String, hashes: List<String>): Result<Unit> =
+        update(token, hashes) { ControlApi.open(server, "/api/vkhashes") }
+
+    internal suspend fun update(
+        token: String, hashes: List<String>, open: () -> HttpURLConnection,
+    ): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val conn = open()
+                try {
+                    conn.requestMethod = "POST"
+                    conn.instanceFollowRedirects = false
+                    conn.doOutput = true
+                    conn.connectTimeout = 5000
+                    conn.readTimeout = 5000
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.setRequestProperty("Authorization", "Bearer $token")
+                    val body = JSONObject().put("hashes", JSONArray(hashes)).toString()
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val status = conn.responseCode
+                    if (status !in 200..299) {
+                        throw IOException(
+                            if (status == 401 || status == 403) "Войдите снова как администратор сервера"
+                            else "Сервер вернул HTTP $status"
+                        )
+                    }
+                    if (status != HttpURLConnection.HTTP_NO_CONTENT) {
+                        val response = conn.inputStream.bufferedReader().use { JSONObject(it.readText()) }
+                        if (!response.optBoolean("success")) {
+                            throw IOException("Сервер не подтвердил сохранение хешей VK")
+                        }
+                    }
+                } finally {
+                    conn.disconnect()
+                }
             }
         }
 }

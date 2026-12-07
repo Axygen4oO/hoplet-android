@@ -6,13 +6,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -26,23 +25,25 @@ private const val TUNNEL_NOTIFICATION_ID = 1
 
 class TunnelService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
     private var updateJob: Job? = null
+    private var startupJob: Job? = null
     private var lastNotificationText: String? = null
+    private var lastPublishedEnabled: Boolean? = null
     private lateinit var networkMonitor: TunnelNetworkMonitor
     private var lastVpnReconnectAttemptMs = 0L
 
     private fun resolvedVkHashesFromIntent(intent: Intent): ResolvedVkHashes? {
+        val source = SettingsStore.normalizeVkHashSource(
+            intent.getStringExtra("vk_hash_source") ?: SettingsStore.VK_HASH_SOURCE_SERVER
+        )
         val hashes = SettingsStore.normalizeVkHashes(intent.getStringExtra("vk_hashes"))
-        if (hashes.isNullOrBlank()) return null
+        if (hashes.isBlank()) return null
         return ResolvedVkHashes(
-            source = SettingsStore.normalizeVkHashSource(intent.getStringExtra("vk_hash_source")),
+            source = source,
             hashes = hashes,
             usedServerCache = intent.getBooleanExtra("server_hashes_used_cache", false),
             serverHashesFetchedFreshFromApi = intent.getBooleanExtra("server_hashes_fresh_from_api", false),
-            serverCacheFallbackHashes = SettingsStore.normalizeVkHashes(
-                intent.getStringExtra("server_hash_fallback_cache")
-            ),
+            serverCacheFallbackHashes = SettingsStore.normalizeVkHashes(intent.getStringExtra("server_hash_fallback_cache")),
         )
     }
 
@@ -50,8 +51,6 @@ class TunnelService : Service() {
         super.onCreate()
         NotificationHelper.ensureTunnelChannel(this)
         createNotificationChannel()
-        // Сразу берем лок при создании
-        acquireWakeLock()
         networkMonitor = TunnelNetworkMonitor(
             context = applicationContext,
             updateNotification = ::updateNotification,
@@ -62,7 +61,7 @@ class TunnelService : Service() {
             restartTransport = { reason, details, stabilizationDelayMs ->
                 TunnelManager.restartTransport(reason, details, stabilizationDelayMs)
             },
-            stopTunnel = ::stopTunnel,
+            stopTunnel = { stopTunnel(force = true) },
         )
         networkMonitor.start()
     }
@@ -76,11 +75,13 @@ class TunnelService : Service() {
 
         when (intent.action) {
             "START", "START_FORCED" -> {
+                if (startupJob?.isActive == true || TunnelManager.running.value) return START_STICKY
                 val notification = createNotification("Запуск...")
                 startPersistentForeground(notification)
+                TunnelManager.beginConnecting()
                 android.util.Log.d("TUNNEL", "Starting tunnel")
                 val appContext = applicationContext
-                TunnelManager.scope.launch {
+                startupJob = TunnelManager.scope.launch {
                     try {
                         val store = SettingsStore(appContext)
                         SettingsStore.awaitMigrations(appContext)
@@ -109,22 +110,25 @@ class TunnelService : Service() {
                             intent.getStringExtra("obfs_mode")?.takeIf { it.isNotEmpty() }
                                 ?: store.obfsMode.first()
                         )
-                        val resolvedHashes = resolvedVkHashesFromIntent(intent)
-                            ?: VkHashSourceResolver.resolveForConnection(
+                        val teams = store.vkTeamsCreds.first()
+                        val resolvedHashes = if (teams) null else {
+                            resolvedVkHashesFromIntent(intent) ?: VkHashSourceResolver.resolveForConnection(
                                 context = appContext,
                                 settingsStore = store,
                                 peer = baseHost,
                             )
+                        }
                         val currentProfileId = store.currentProfileId.first()
                         
                         val params = TunnelParams(
                             peer = peerWithPort,
                             host = baseHost,
-                            vkHashes = resolvedHashes.hashes,
-                            vkHashSource = resolvedHashes.source,
-                            serverHashFallbackCache = resolvedHashes.serverCacheFallbackHashes,
-                            serverHashesFetchedFreshFromApi = resolvedHashes.serverHashesFetchedFreshFromApi,
-                            usedServerCacheOnResolve = resolvedHashes.usedServerCache,
+                            vkHashes = resolvedHashes?.hashes.orEmpty(),
+                            vkHashSource = resolvedHashes?.source ?: SettingsStore.VK_HASH_SOURCE_LOCAL,
+                            serverHashFallbackCache = resolvedHashes?.serverCacheFallbackHashes.orEmpty(),
+                            serverHashesFetchedFreshFromApi = resolvedHashes?.serverHashesFetchedFreshFromApi == true,
+                            usedServerCacheOnResolve = resolvedHashes?.usedServerCache == true,
+
                             secondaryVkHash = intent.getStringExtra("secondary_vk_hash")?.takeIf { it.isNotEmpty() } ?: store.secondaryVkHash.first(),
                             workersPerHash = intent.getIntExtra("workers_per_hash", 0).takeIf { it > 0 } ?: store.workersPerHash.first(),
                             port = intent.getIntExtra("port", 0).takeIf { it > 0 } ?: store.listenPort.first(),
@@ -139,14 +143,14 @@ class TunnelService : Service() {
                             protocol = intent.getStringExtra("protocol")?.takeIf { it.isNotEmpty() } ?: store.protocol.first(),
                             captchaMode = sanitizeCaptchaMode(intent.getStringExtra("captcha_mode")?.takeIf { it.isNotEmpty() } ?: store.captchaMode.first()),
                             captchaSolveMethod = intent.getStringExtra("captcha_solve_method")?.takeIf { it.isNotEmpty() } ?: store.captchaSolveMethod.first(),
-                            vkAuthMode = intent.getStringExtra("vk_auth_mode")?.takeIf { it.isNotEmpty() } ?: store.vkAuthMode.first(),
+                            vkAuthMode = if (teams) SettingsStore.VK_AUTH_TEAMS else intent.getStringExtra("vk_auth_mode")?.takeIf { it.isNotEmpty() } ?: store.vkAuthMode.first(),
                             vkAnonPath = vkAnonPath,
                             goDnsArg = goDnsArg,
                             obfsMode = obfsMode,
                             detailedLogs = store.detailedLogs.first()
                         )
                         launch(Dispatchers.Main) {
-                            if (params.peer.isNotEmpty() && params.vkHashes.isNotEmpty() && params.connectionPassword.isNotEmpty()) {
+                            if (params.canStart) {
                                 if (intent.action == "START_FORCED") {
                                     TunnelManager.showBlockerWarning.value = false
                                     startTunnel(params, forceStart = true)
@@ -154,15 +158,20 @@ class TunnelService : Service() {
                                     startTunnel(params, forceStart = false)
                                 }
                             } else {
-                                stopTunnel()
+                                failStartup(resolvedHashes?.errorMessage ?: "Проверьте параметры подключения")
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
-                        launch(Dispatchers.Main) { stopTunnel() }
+                        launch(Dispatchers.Main) {
+                            Log.e("TunnelService", "Не удалось подготовить подключение", e)
+                            failStartup("Не удалось подготовить подключение")
+                        }
                     }
                 }
             }
-            "STOP" -> stopTunnel()
+            "STOP" -> stopTunnel(force = true)
             "DEPLOY_START" -> {
                 val notification = createNotification("Установка на сервер...", "DEPLOY_CANCEL", "Отменить")
                 startPersistentForeground(notification)
@@ -171,9 +180,11 @@ class TunnelService : Service() {
             "DEPLOY_CANCEL" -> {
                 com.wdtt.client.DeployManager.writeError("[!] ❌ Установка отменена пользователем")
                 com.wdtt.client.DeployManager.stopDeploy("error: Отменена пользователем")
+                releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
             }
             "DEPLOY_STOP" -> {
+                releaseWakeLock()
                 if (!TunnelManager.enabled.value) {
                     stopTunnel()
                 } else {
@@ -185,11 +196,13 @@ class TunnelService : Service() {
     }
 
     private fun restoreTunnel() {
+        if (startupJob?.isActive == true || TunnelManager.running.value) return
         val notification = createNotification("Восстановление соединения...")
         startPersistentForeground(notification)
+        TunnelManager.beginConnecting()
         
         val appContext = applicationContext
-        TunnelManager.scope.launch {
+        startupJob = TunnelManager.scope.launch {
             try {
                 val store = SettingsStore(appContext)
                 SettingsStore.awaitMigrations(appContext)
@@ -206,7 +219,8 @@ class TunnelService : Service() {
                     else -> serverDtlsPort
                 }
                 val peerWithPort = if (baseHost.isBlank()) baseHost else PeerAddress.ensurePort(baseHost, serverPort)
-                val resolvedHashes = VkHashSourceResolver.resolveForConnection(
+                val teams = store.vkTeamsCreds.first()
+                val resolvedHashes = if (teams) null else VkHashSourceResolver.resolveForConnection(
                     context = appContext,
                     settingsStore = store,
                     peer = baseHost,
@@ -215,11 +229,12 @@ class TunnelService : Service() {
                 val params = TunnelParams(
                     peer = peerWithPort,
                     host = baseHost,
-                    vkHashes = resolvedHashes.hashes,
-                    vkHashSource = resolvedHashes.source,
-                    serverHashFallbackCache = resolvedHashes.serverCacheFallbackHashes,
-                    serverHashesFetchedFreshFromApi = resolvedHashes.serverHashesFetchedFreshFromApi,
-                    usedServerCacheOnResolve = resolvedHashes.usedServerCache,
+                    vkHashes = resolvedHashes?.hashes.orEmpty(),
+                    vkHashSource = resolvedHashes?.source ?: SettingsStore.VK_HASH_SOURCE_LOCAL,
+                    serverHashFallbackCache = resolvedHashes?.serverCacheFallbackHashes.orEmpty(),
+                    serverHashesFetchedFreshFromApi = resolvedHashes?.serverHashesFetchedFreshFromApi == true,
+                    usedServerCacheOnResolve = resolvedHashes?.usedServerCache == true,
+
                     secondaryVkHash = store.secondaryVkHash.first(),
                     workersPerHash = store.workersPerHash.first(),
                     port = store.listenPort.first(),
@@ -233,26 +248,27 @@ class TunnelService : Service() {
                     connectionPassword = store.connectionPassword.first(),
                     captchaMode = sanitizeCaptchaMode(store.captchaMode.first()),
                     captchaSolveMethod = store.captchaSolveMethod.first(),
-                    vkAuthMode = store.vkAuthMode.first(),
+                    vkAuthMode = if (teams) SettingsStore.VK_AUTH_TEAMS else store.vkAuthMode.first(),
                     vkAnonPath = SettingsStore.normalizeVkAnonPath(store.vkAnonPath.first()),
                     goDnsArg = store.resolveGoDnsArg(),
                     obfsMode = SettingsStore.normalizeObfsMode(store.obfsMode.first()),
                     detailedLogs = store.detailedLogs.first()
                 )
-                if (params.peer.isNotEmpty() && params.vkHashes.isNotEmpty()) {
+                if (params.canStart) {
                     launch(Dispatchers.Main) {
                         startTunnel(params)
                     }
                 } else {
                     launch(Dispatchers.Main) {
-                        stopTunnel()
+                        failStartup(resolvedHashes?.errorMessage ?: "Проверьте параметры подключения")
                     }
                 }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 launch(Dispatchers.Main) {
-                    stopTunnel()
+                    Log.e("TunnelService", "Не удалось восстановить подключение", e)
+                    failStartup("Не удалось восстановить подключение")
                 }
             }
         }
@@ -261,12 +277,12 @@ class TunnelService : Service() {
     private fun startTunnel(params: TunnelParams, forceStart: Boolean = false) {
         updateNotification("Подключение...")
         acquireWakeLock()
-        acquireWifiLock()
         ServerNotificationManager.startForTunnel(applicationContext)
 
-        // Подготавливаем CaptchaWebViewManager (не создаёт WebView — просто сохраняет контекст)
-        // Вызываем всегда — дёшево, а WebView создаётся на лету при каждом запросе капчи
-        CaptchaWebViewManager.onTunnelStart(applicationContext)
+        // WebView при необходимости создаётся во время подключения через звонок VK.
+        if (!params.usesVkTeams) {
+            CaptchaWebViewManager.onTunnelStart(applicationContext)
+        }
 
 
         TunnelManager.start(
@@ -275,19 +291,27 @@ class TunnelService : Service() {
             isSwitching = false,
             forceStart = forceStart
         )
+        networkMonitor.onTunnelStarted()
         startStatsUpdater()
     }
 
-    private fun stopTunnel() {
+    private fun failStartup(message: String) {
+        stopTunnel(force = true)
+        TunnelManager.addNetworkLog(message)
+        ConnectionProgressManager.failCurrent(message)
+    }
+
+    private fun stopTunnel(force: Boolean = false) {
+        startupJob?.cancel()
+        startupJob = null
         updateJob?.cancel()
         ServerNotificationManager.stopForTunnel()
 
         // Уничтожаем текущий WebView (если капча решается) и чистим контекст
         CaptchaWebViewManager.onTunnelStop()
 
-        TunnelManager.stop()
+        TunnelManager.stop(force)
         releaseWakeLock()
-        releaseWifiLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         getSystemService(NotificationManager::class.java).cancel(TUNNEL_NOTIFICATION_ID)
         TunnelWidgetProvider.updateWidgetState(applicationContext, false, "Нажмите для подключения")
@@ -314,26 +338,7 @@ class TunnelService : Service() {
             "wdtt:tunnel_cpu"
         ).apply { 
             setReferenceCounted(false)
-            acquire() 
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun acquireWifiLock() {
-        if (wifiLock?.isHeld == true) return
-        val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
-        
-        // Используем WIFI_MODE_FULL_LOW_LATENCY для Android 10+, 
-        // это предотвращает отключение радиомодуля при выключенном экране
-        val mode = if (Build.VERSION.SDK_INT >= 29) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        }
-        
-        wifiLock = wm.createWifiLock(mode, "wdtt:wifi_perf").apply { 
-            setReferenceCounted(false)
-            acquire() 
+            acquire(120_000L)
         }
     }
 
@@ -344,18 +349,12 @@ class TunnelService : Service() {
         wakeLock = null
     }
 
-    private fun releaseWifiLock() {
-        if (wifiLock?.isHeld == true) {
-            wifiLock?.release()
-        }
-        wifiLock = null
-    }
-
     private fun startStatsUpdater() {
         updateJob?.cancel()
         updateJob = TunnelManager.scope.launch(Dispatchers.Main) {
             // Сторож следит за пропажей уже поднятого TUN-интерфейса, а не за его
             // отсутствием во время подключения (капча, VK-креды и т.д.).
+            val wireGuard = WireGuardHelper(applicationContext)
             var wasEverUp = false
             delay(1000)
 
@@ -369,14 +368,14 @@ class TunnelService : Service() {
 
             try {
                 while (isActive) {
-                    if (!TunnelManager.enabled.value && !networkMonitor.isTunnelPaused) {
+                    if (!TunnelManager.enabled.value) {
                         // Пользователь полностью выключил туннель — сервис больше не нужен.
                         stopSelf()
                         break
                     }
                     if (TunnelManager.running.value && !networkMonitor.isTunnelPaused) {
-                        val helper = WireGuardHelper(applicationContext)
-                        when (helper.watchdogState()) {
+                        releaseWakeLock()
+                        when (wireGuard.watchdogState()) {
                             WireGuardHelper.WatchdogState.UP -> wasEverUp = true
                             WireGuardHelper.WatchdogState.DISABLED_BY_EMPTY_WHITELIST -> Unit
                             WireGuardHelper.WatchdogState.DOWN -> {
@@ -466,23 +465,33 @@ class TunnelService : Service() {
     }
 
     private fun updateNotification(text: String) {
-        val notificationChanged = lastNotificationText != text
-        lastNotificationText = text
-        if (notificationChanged) {
+        val enabled = TunnelManager.enabled.value
+        val stateChanged = lastPublishedEnabled != enabled
+        if (lastNotificationText == text && !stateChanged) return
+        if (lastNotificationText != text) {
+            lastNotificationText = text
             val notification = createNotification(text)
             // Обновляем через startForeground — так надёжнее на Android 13+ и китайских прошивках.
             startPersistentForeground(notification)
         }
-        TunnelWidgetProvider.updateWidgetState(applicationContext, TunnelManager.enabled.value, text)
-        QuickToggleTileService.requestTileUpdate(applicationContext)
-        AppShortcuts.refreshAsync(applicationContext)
+        TunnelWidgetProvider.updateWidgetState(applicationContext, enabled, text)
+        if (stateChanged) {
+            lastPublishedEnabled = enabled
+            QuickToggleTileService.requestTileUpdate(applicationContext)
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         networkMonitor.stop()
-        ServerNotificationManager.stopForTunnel()
-        stopTunnel()
+        if (startupJob?.isActive == true || TunnelManager.enabled.value || TunnelManager.running.value) {
+            stopTunnel(force = true)
+        } else {
+            updateJob?.cancel()
+            ServerNotificationManager.stopForTunnel()
+            TunnelManager.stop(force = true, showDisconnecting = false)
+            releaseWakeLock()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

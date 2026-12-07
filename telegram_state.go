@@ -6,11 +6,13 @@ type TelegramState struct {
 	WaitingForLabel   bool
 	WaitingForPlan    bool
 
-	WaitingExtendDays     bool
-	WaitingSetDays        bool
-	WaitingUserExtendDays bool
-	WaitingUserMessage    bool
-	WaitingBulkExtendDays bool
+	WaitingExtendDays      bool
+	WaitingSetDays         bool
+	WaitingUserExtendDays  bool
+	WaitingUserMessage     bool
+	WaitingUserSearch      bool
+	WaitingUserDeviceLimit bool
+	WaitingBulkExtendDays  bool
 
 	TargetPassword           string
 	TargetUserSubscriptionID string
@@ -20,8 +22,10 @@ type TelegramState struct {
 	TempLabel   string
 	TempPlan    string
 
-	WizardDays    int
-	WizardDevices int
+	WizardDays               int
+	WizardDevices            int
+	WizardDeviceLimitCurrent int
+	PendingUserDeviceLimit   bool
 
 	BulkExtendMessageID      int
 	BulkExtendDays           int64

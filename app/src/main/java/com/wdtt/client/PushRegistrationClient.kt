@@ -67,7 +67,7 @@ object PushRegistrationClient {
             val port = if (settings.manualPortsEnabled.first()) settings.serverDtlsPort.first() else 56000
             val enabled = settings.pushEnabled.first() && NotificationHelper.areNotificationsEnabled(appContext)
             val endpoint = PeerAddress.httpEndpoint(peer, port)
-            val url = "http://$endpoint/api/push/register"
+            val url = "https://$endpoint/api/push/register"
             val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val tokenHash = fingerprint(token)
             val identityHash = fingerprint(subscriptionPassword + "\u0000" + androidDeviceId)
@@ -149,7 +149,7 @@ object PushRegistrationClient {
             if (peer.isBlank() || password.isBlank()) return@withLock
             val port = if (settings.manualPortsEnabled.first()) settings.serverDtlsPort.first() else 56000
             val body = JSONObject().put("installation_id", installationId(appContext)).put("device_id", deviceId(appContext)).toString()
-            post("http://${PeerAddress.httpEndpoint(peer, port)}/api/push/unregister", password, body)
+            post("https://${PeerAddress.httpEndpoint(peer, port)}/api/push/unregister", password, body)
             lifecycle.clear(); appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(REGISTERED_TOKEN_HASH).remove(REGISTERED_IDENTITY_HASH).apply()
         }
     }
@@ -159,12 +159,13 @@ object PushRegistrationClient {
         val port = if (settings.manualPortsEnabled.first()) settings.serverDtlsPort.first() else 56000
 		val prefs = JSONObject().apply { put("enabled", enabled); put("subscription_updates", subscriptionUpdates); put("subscription_reminders", reminders); put("product_updates", updates); put("security_alerts", security); put("promotions", promotions); put("schema_version", 2) }
         val body = JSONObject().put("installation_id", installationId(appContext)).put("device_id", current.third).put("preferences", prefs).toString()
-        post("http://${PeerAddress.httpEndpoint(current.first, port)}/api/push/preferences", current.second, body)
+        post("https://${PeerAddress.httpEndpoint(current.first, port)}/api/push/preferences", current.second, body)
     }
 
     private data class PostResult(val status: Int, val error: Throwable? = null)
     private fun post(url: String, credential: String, body: String): PostResult = runCatching {
         val connection = URL(url).openConnection() as HttpURLConnection
+        connection.instanceFollowRedirects = false
         connection.requestMethod = "POST"; connection.connectTimeout = 5_000; connection.readTimeout = 5_000; connection.doOutput = true
         connection.setRequestProperty("Authorization", "Bearer $credential"); connection.setRequestProperty("Content-Type", "application/json")
         connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }; connection.responseCode.also { connection.disconnect() }

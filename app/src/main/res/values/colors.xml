@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="notification_accent">#29C39A</color>
+    <color name="notification_accent">#4DE5E7</color>
+    <color name="hoplet_window_background">#060D1A</color>
 </resources>

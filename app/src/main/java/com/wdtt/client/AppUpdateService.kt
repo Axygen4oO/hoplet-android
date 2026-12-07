@@ -5,8 +5,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
-import android.content.pm.PackageInfo
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -16,7 +14,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.content.pm.PackageInfoCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,14 +33,13 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
-import java.security.MessageDigest
-import java.util.zip.ZipFile
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 class AppUpdateService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val commandMutex = Mutex()
+    private val apkVerifier by lazy { UpdateApkVerifier(applicationContext) }
     private lateinit var settingsStore: SettingsStore
     private lateinit var notificationManager: NotificationManager
     private lateinit var connectivityManager: ConnectivityManager
@@ -120,7 +116,6 @@ class AppUpdateService : Service() {
 
                     ACTION_PAUSE_APP_UPDATE -> pauseDownload()
                     ACTION_CANCEL_APP_UPDATE -> cancelDownload()
-                    ACTION_INSTALL_APP_UPDATE -> installDownloadedApk()
                     ACTION_CLEAR_APP_UPDATE -> clearStoredUpdate()
                     ACTION_RESTORE_APP_UPDATE -> restoreIfNeeded()
                 }
@@ -159,13 +154,14 @@ class AppUpdateService : Service() {
         if (snapshot.filePath.isNotBlank()) {
             val readyFile = File(snapshot.filePath)
             if (readyFile.exists()) {
-                when (val verification = verifyDownloadedApk(readyFile, snapshot)) {
-                    is VerificationResult.Failure -> {
+                ensureForeground(snapshot.copy(phase = AppUpdatePhase.VERIFYING))
+                when (val verification = apkVerifier.verify(readyFile, snapshot)) {
+                    is UpdateApkVerifier.VerificationResult.Failure -> {
                         readyFile.delete()
                         Log.w(LOG_TAG, "Deleting stale ready APK for ${snapshot.versionTag}: ${verification.message}")
                     }
 
-                    is VerificationResult.Success -> {
+                    is UpdateApkVerifier.VerificationResult.Success -> {
                         markReady(snapshot, readyFile, verification.sha256, "Файл уже скачан, можно устанавливать")
                         return
                     }
@@ -199,59 +195,6 @@ class AppUpdateService : Service() {
         controlRequest = ControlRequest.CANCEL
         activeCall?.cancel()
         downloadJob?.cancel()
-    }
-
-    private suspend fun installDownloadedApk() {
-        val snapshot = settingsStore.updateDownloadState.first()
-        val apkFile = snapshot.filePath.takeIf { it.isNotBlank() }?.let(::File)
-        val release = snapshot.toReleaseInfo()
-        if (release == null || !isProductionOtaRelease(release) ||
-            snapshot.source != RemoteVersionSource.Release ||
-            snapshot.phase != AppUpdatePhase.READY_TO_INSTALL || apkFile == null || !apkFile.exists()
-        ) {
-            markError(snapshot, "Файл обновления не найден, скачайте APK заново")
-            return
-        }
-
-        when (val verification = verifyDownloadedApk(apkFile, snapshot)) {
-            is VerificationResult.Failure -> {
-                apkFile.delete()
-                markError(snapshot, verification.message)
-                return
-            }
-
-            is VerificationResult.Success -> {
-                when (val result = installApk(this, apkFile)) {
-                    InstallApkResult.Started -> {
-                        val updated = snapshot.copy(
-                            lastVerifiedSha256 = verification.sha256,
-                            lastError = "",
-                            statusMessage = "Открыт системный установщик APK",
-                            updatedAt = System.currentTimeMillis(),
-                        )
-                        settingsStore.saveUpdateDownloadState(updated)
-                        showDetachedNotification(updated)
-                        stopSelf()
-                    }
-
-                    InstallApkResult.PermissionRequired -> {
-                        val updated = snapshot.copy(
-                            lastVerifiedSha256 = verification.sha256,
-                            lastError = "",
-                            statusMessage = "Разрешите установку APK и повторите действие",
-                            updatedAt = System.currentTimeMillis(),
-                        )
-                        settingsStore.saveUpdateDownloadState(updated)
-                        showDetachedNotification(updated)
-                        stopSelf()
-                    }
-
-                    is InstallApkResult.Failed -> {
-                        markError(snapshot, result.message)
-                    }
-                }
-            }
-        }
     }
 
     private suspend fun clearStoredUpdate() {
@@ -345,13 +288,13 @@ class AppUpdateService : Service() {
             val partFile = File(snapshot.tempFilePath)
 
             if (targetFile.exists()) {
-                when (val verification = verifyDownloadedApk(targetFile, snapshot)) {
-                    is VerificationResult.Success -> {
+                when (val verification = apkVerifier.verify(targetFile, snapshot)) {
+                    is UpdateApkVerifier.VerificationResult.Success -> {
                         markReady(snapshot, targetFile, verification.sha256, "Файл уже скачан, можно устанавливать")
                         return
                     }
 
-                    is VerificationResult.Failure -> {
+                    is UpdateApkVerifier.VerificationResult.Failure -> {
                         targetFile.delete()
                     }
                 }
@@ -370,7 +313,6 @@ class AppUpdateService : Service() {
         targetFile: File,
     ) {
         var snapshot = initialSnapshot
-        var restartWithoutResume = false
 
         while (true) {
             if (controlRequest == ControlRequest.CANCEL) {
@@ -383,19 +325,19 @@ class AppUpdateService : Service() {
                 return
             }
 
-            val existingBytes = if (partFile.exists() && !restartWithoutResume) partFile.length() else 0L
-            if (restartWithoutResume && partFile.exists()) {
-                partFile.delete()
-            }
+            val etag = strongUpdateEtag(snapshot.partialEtag)
+            val existingBytes = if (etag != null) partFile.length() else 0L
 
             val request = Request.Builder()
                 .url(snapshot.downloadUrl)
                 .get()
                 .header("User-Agent", "qWDTTAndroid/${BuildConfig.VERSION_NAME}")
                 .header("Accept", "application/vnd.android.package-archive,application/octet-stream,*/*")
+                .header("Accept-Encoding", "identity")
                 .apply {
                     if (existingBytes > 0L) {
                         header("Range", "bytes=$existingBytes-")
+                        header("If-Range", requireNotNull(etag))
                     }
                 }
                 .build()
@@ -403,52 +345,65 @@ class AppUpdateService : Service() {
             try {
                 activeCall = httpClient.newCall(request)
                 activeCall!!.execute().use { response ->
-                    when {
-                        response.code == 416 && existingBytes > 0L -> {
-                            restartWithoutResume = true
-                            continue
-                        }
-
-                        response.code !in 200..299 && response.code != 206 -> {
-                            throw DownloadHttpException(response.code, response.peekBody(512 * 1024).string())
-                        }
-
-                        response.code == 200 && existingBytes > 0L -> {
-                            restartWithoutResume = true
-                            snapshot = snapshot.copy(
-                                downloadedBytes = 0L,
-                                speedBytesPerSecond = 0L,
-                                estimatedRemainingMs = -1L,
-                                statusMessage = "Сервер не поддержал докачку, начинаем заново",
-                                updatedAt = System.currentTimeMillis(),
-                            )
-                            settingsStore.saveUpdateDownloadState(snapshot)
-                            ensureForeground(snapshot)
-                            continue
-                        }
+                    val body = response.body
+                    val responseEtag = response.header("ETag")
+                    val declaredLength = body?.contentLength() ?: -1L
+                    val rangeTotal = if (response.code == 206 && existingBytes > 0L) {
+                        validatedUpdateRangeTotal(
+                            response.header("Content-Range"),
+                            existingBytes,
+                            declaredLength,
+                            snapshot.downloadSizeBytes,
+                            requireNotNull(etag),
+                            responseEtag,
+                        )
+                    } else {
+                        null
                     }
-
-                    val append = response.code == 206 && existingBytes > 0L
-                    val body = response.body ?: throw IOException("Пустой ответ сервера обновлений")
+                    if (existingBytes > 0L && (response.code == 416 || response.code == 206 && rangeTotal == null)) {
+                        requirePartRemoved(partFile)
+                        snapshot = snapshot.copy(partialEtag = "", downloadedBytes = 0L, rangeSupported = false)
+                        settingsStore.saveUpdateDownloadState(snapshot)
+                        continue
+                    }
+                    if (response.code != 200 && rangeTotal == null) {
+                        throw DownloadHttpException(response.code, response.peekBody(512 * 1024).string())
+                    }
+                    val encoding = response.header("Content-Encoding")
+                    if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
+                        throw IOException("Сервер изменил кодирование APK")
+                    }
+                    val append = rangeTotal != null
+                    val responseBody = body ?: throw IOException("Пустой ответ сервера обновлений")
                     validateApkResponse(response, append)
-                    val totalBytes = resolveTotalBytes(response, existingBytes, snapshot.downloadSizeBytes)
-                    if (!hasEnoughDiskSpace(totalBytes, existingBytes)) {
+                    val expectedSize = snapshot.downloadSizeBytes
+                    if (!append && expectedSize > 0L && declaredLength >= 0L && declaredLength != expectedSize) {
+                        throw IOException("Размер APK отличается от опубликованного")
+                    }
+                    val totalBytes = rangeTotal ?: expectedSize.takeIf { it > 0L } ?: declaredLength.coerceAtLeast(0L)
+                    if (!append) requirePartRemoved(partFile)
+                    val retainedBytes = if (append) existingBytes else 0L
+                    if (!hasEnoughDiskSpace(totalBytes, retainedBytes)) {
                         throw IOException("Недостаточно свободного места")
                     }
 
                     snapshot = snapshot.copy(
                         phase = AppUpdatePhase.DOWNLOADING,
-                        downloadedBytes = if (append) existingBytes else 0L,
+                        downloadedBytes = retainedBytes,
                         totalBytes = totalBytes,
                         rangeSupported = append || supportsByteRange(response),
+                        partialEtag = if (append) requireNotNull(etag) else strongUpdateEtag(responseEtag).orEmpty(),
                         statusMessage = if (append) "Продолжаем загрузку" else "",
                         updatedAt = System.currentTimeMillis(),
                     )
                     settingsStore.saveUpdateDownloadState(snapshot)
                     ensureForeground(snapshot)
 
-                    writeResponseBodyToFile(body.byteStream(), partFile, append, snapshot) { updated ->
+                    writeResponseBodyToFile(responseBody.byteStream(), partFile, append, snapshot) { updated ->
                         snapshot = updated
+                    }
+                    if (totalBytes > 0L && partFile.length() != totalBytes) {
+                        throw IOException("APK загружен не полностью")
                     }
                 }
 
@@ -526,12 +481,12 @@ class AppUpdateService : Service() {
             return
         }
 
-        when (val verification = verifyDownloadedApk(targetFile, snapshot)) {
-            is VerificationResult.Success -> {
+        when (val verification = apkVerifier.verify(targetFile, snapshot)) {
+            is UpdateApkVerifier.VerificationResult.Success -> {
                 markReady(snapshot, targetFile, verification.sha256, "APK готов к установке")
             }
 
-            is VerificationResult.Failure -> {
+            is UpdateApkVerifier.VerificationResult.Failure -> {
                 targetFile.delete()
                 markError(snapshot, verification.message)
             }
@@ -558,6 +513,9 @@ class AppUpdateService : Service() {
                     val bytesRead = input.read(buffer)
                     if (bytesRead < 0) break
 
+                    if (snapshot.totalBytes > 0L && downloadedBytes + bytesRead > snapshot.totalBytes) {
+                        throw IOException("Сервер передал больше данных, чем заявлено для APK")
+                    }
                     output.write(buffer, 0, bytesRead)
                     downloadedBytes += bytesRead
                     speedWindowBytes += bytesRead.toLong()
@@ -609,10 +567,13 @@ class AppUpdateService : Service() {
         val existing = settingsStore.updateDownloadState.first()
         val apkFile = appUpdateApkFile(this, release.versionTag)
         val partFile = appUpdatePartFile(this, release.versionTag)
+        val sameArtifact = existing.matchesVersion(release.versionTag) &&
+            existing.versionCode == (release.versionCode ?: -1L) &&
+            existing.downloadUrl == release.downloadUrl.orEmpty() &&
+            existing.expectedSha256.equals(release.expectedSha256.orEmpty(), ignoreCase = true)
         val downloadedBytes = when {
             apkFile.exists() -> apkFile.length()
-            partFile.exists() -> partFile.length()
-            existing.matchesVersion(release.versionTag) -> existing.downloadedBytes
+            sameArtifact && partFile.exists() -> partFile.length()
             else -> 0L
         }
 
@@ -645,7 +606,7 @@ class AppUpdateService : Service() {
             filePath = apkFile.absolutePath,
             tempFilePath = partFile.absolutePath,
             downloadedBytes = downloadedBytes,
-            totalBytes = maxOf(existing.totalBytes, release.downloadSizeBytes, downloadedBytes),
+            totalBytes = maxOf(release.downloadSizeBytes, downloadedBytes),
             speedBytesPerSecond = 0L,
             estimatedRemainingMs = -1L,
             startedAt = existing.startedAt.takeIf { existing.matchesVersion(release.versionTag) } ?: 0L,
@@ -653,7 +614,8 @@ class AppUpdateService : Service() {
             lastError = "",
             lastVerifiedSha256 = existing.lastVerifiedSha256.takeIf { existing.matchesVersion(release.versionTag) }.orEmpty(),
             statusMessage = "",
-            rangeSupported = existing.rangeSupported && existing.matchesVersion(release.versionTag),
+            rangeSupported = existing.rangeSupported && sameArtifact,
+            partialEtag = existing.partialEtag.takeIf { sameArtifact }.orEmpty(),
             autoResumeOnNetwork = false,
         )
     }
@@ -893,7 +855,7 @@ class AppUpdateService : Service() {
                 builder.addAction(
                     android.R.drawable.stat_sys_download_done,
                     "Установить",
-                    servicePendingIntent(ACTION_INSTALL_APP_UPDATE)
+                    contentPendingIntent(openUpdate = true)
                 )
                 builder.addAction(
                     android.R.drawable.ic_menu_delete,
@@ -916,12 +878,13 @@ class AppUpdateService : Service() {
         )
     }
 
-    private fun contentPendingIntent(): PendingIntent {
+    private fun contentPendingIntent(openUpdate: Boolean = false): PendingIntent {
         val intent = Intent(this, MainActivity::class.java).apply {
+            if (openUpdate) action = ACTION_OPEN_DOWNLOADED_UPDATE
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return PendingIntent.getActivity(this, 0, intent, flags)
+        return PendingIntent.getActivity(this, if (openUpdate) 1 else 0, intent, flags)
     }
 
     private fun acquireWakeLock() {
@@ -982,20 +945,8 @@ class AppUpdateService : Service() {
             error is java.net.UnknownHostException
     }
 
-    private fun resolveTotalBytes(response: Response, existingBytes: Long, hintedTotalBytes: Long): Long {
-        val contentRange = response.header("Content-Range")
-        val totalFromRange = contentRange
-            ?.substringAfterLast('/')
-            ?.toLongOrNull()
-            ?.takeIf { it > 0L }
-        val responseLength = response.body?.contentLength()?.takeIf { it > 0L } ?: 0L
-        return when {
-            totalFromRange != null -> totalFromRange
-            response.code == 206 && responseLength > 0L -> existingBytes + responseLength
-            responseLength > 0L -> responseLength
-            hintedTotalBytes > 0L -> hintedTotalBytes
-            else -> existingBytes
-        }
+    private fun requirePartRemoved(file: File) {
+        if (file.exists() && !file.delete()) throw IOException("Не удалось очистить частично загруженный APK")
     }
 
     private fun validateApkResponse(response: Response, append: Boolean) {
@@ -1039,173 +990,6 @@ class AppUpdateService : Service() {
         }
     }
 
-    private fun verifyDownloadedApk(
-        apkFile: File,
-        snapshot: AppUpdateDownloadSnapshot,
-    ): VerificationResult {
-        if (!apkFile.exists() || !apkFile.isFile || apkFile.length() <= 0L) {
-            return VerificationResult.Failure("Не удалось проверить обновление: файл APK пуст или отсутствует")
-        }
-        val actualSha256 = try {
-            sha256(apkFile)
-        } catch (error: Exception) {
-            Log.e(LOG_TAG, "Failed to calculate SHA-256", error)
-            return VerificationResult.Failure("Не удалось проверить SHA-256 загруженного APK")
-        }
-
-        if (snapshot.updateManifestUrl.isNotBlank() && snapshot.expectedSha256.isBlank()) {
-            return VerificationResult.Failure("Не удалось проверить обновление: в update.json отсутствует SHA-256")
-        }
-        if (snapshot.expectedSha256.isNotBlank() &&
-            !actualSha256.equals(snapshot.expectedSha256, ignoreCase = true)
-        ) {
-            Log.w(LOG_TAG, "Update SHA verification failed: version=${snapshot.versionTag}")
-            return VerificationResult.Failure("Не удалось проверить обновление. Файл поврежден или отличается от опубликованной версии.")
-        }
-        Log.i(LOG_TAG, "Update SHA verification passed: version=${snapshot.versionTag}, size=${apkFile.length()}")
-
-        val archiveInfo = readArchivePackageInfo(apkFile)
-            ?: return VerificationResult.Failure("Загруженный файл не распознан как корректный APK")
-        if (archiveInfo.packageName != packageName) {
-            return VerificationResult.Failure("Загруженный APK принадлежит другому приложению")
-        }
-        Log.i(LOG_TAG, "Update package verification passed: package=${archiveInfo.packageName}")
-
-        if (!hasUniversalNativeLibraries(apkFile)) {
-            return VerificationResult.Failure("APK не является универсальной production-сборкой")
-        }
-
-        when (val certificateCheck = checkSigningCertificate(apkFile)) {
-            CertificateCheck.Success -> Unit
-            is CertificateCheck.Failure -> {
-                Log.w(LOG_TAG, "Update certificate verification failed: remote=${certificateCheck.remoteSha256}, installed=${certificateCheck.installedSha256}")
-                return VerificationResult.Failure(certificateCheck.message)
-            }
-        }
-        Log.i(LOG_TAG, "Update certificate verification passed: version=${snapshot.versionTag}")
-
-        val installedInfo = readInstalledPackageInfo()
-            ?: return VerificationResult.Success(actualSha256)
-        val downloadedVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
-        val installedVersionCode = PackageInfoCompat.getLongVersionCode(installedInfo)
-        if (snapshot.versionCode >= 0L && downloadedVersionCode != snapshot.versionCode) {
-            return VerificationResult.Failure("Версия APK не совпадает с update.json")
-        }
-        if (downloadedVersionCode <= installedVersionCode) {
-            return VerificationResult.Failure("Скачанная версия не новее установленной")
-        }
-
-        return VerificationResult.Success(actualSha256)
-    }
-
-    /** Проверяет подпись APK через PackageManager (v2/v3 на API 28+). */
-    private fun checkSigningCertificate(apkFile: File): CertificateCheck {
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val archive = packageManager.getPackageArchiveInfo(
-                    apkFile.absolutePath,
-                    PackageManager.GET_SIGNING_CERTIFICATES
-                ) ?: return@runCatching CertificateCheck.Failure("Не удалось прочитать сертификат APK", null, null)
-                val installed = packageManager.getPackageInfo(
-                    packageName,
-                    PackageManager.GET_SIGNING_CERTIFICATES
-                )
-                val remoteInfo = archive.signingInfo ?: return@runCatching CertificateCheck.Failure("Не удалось прочитать сертификат APK", null, null)
-                val installedInfo = installed.signingInfo ?: return@runCatching CertificateCheck.Failure("Не удалось прочитать сертификат установленного приложения", null, null)
-                val remoteSignatures = if (remoteInfo.hasMultipleSigners()) {
-                    remoteInfo.apkContentsSigners
-                } else {
-                    remoteInfo.signingCertificateHistory
-                }
-                val installedSignatures = if (installedInfo.hasMultipleSigners()) {
-                    installedInfo.apkContentsSigners
-                } else {
-                    installedInfo.signingCertificateHistory
-                }
-                val remoteDigests = remoteSignatures.map { certificateSha256(it.toByteArray()) }
-                val installedDigests = installedSignatures.map { certificateSha256(it.toByteArray()) }
-                val remoteSha = remoteDigests.firstOrNull { it == PRODUCTION_CERTIFICATE_SHA256.lowercase() }
-                    ?: remoteDigests.firstOrNull()
-                val installedSha = installedDigests.firstOrNull { it == PRODUCTION_CERTIFICATE_SHA256.lowercase() }
-                    ?: installedDigests.firstOrNull()
-                if (!remoteDigests.contains(PRODUCTION_CERTIFICATE_SHA256.lowercase())) {
-                    CertificateCheck.Failure("Сертификат APK не является production-сертификатом", remoteSha, installedSha)
-                } else if (!installedDigests.contains(PRODUCTION_CERTIFICATE_SHA256.lowercase())) {
-                    CertificateCheck.Failure("Текущая версия приложения подписана другим сертификатом. Установите production-сборку перед OTA-обновлением.", remoteSha, installedSha)
-                } else CertificateCheck.Success
-            } else {
-                @Suppress("DEPRECATION")
-                val archive = packageManager.getPackageArchiveInfo(
-                    apkFile.absolutePath,
-                    PackageManager.GET_SIGNATURES
-                ) ?: return@runCatching CertificateCheck.Failure("Не удалось прочитать сертификат APK", null, null)
-                @Suppress("DEPRECATION")
-                val installed = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
-                @Suppress("DEPRECATION")
-                val remoteDigests = archive.signatures.orEmpty().map { certificateSha256(it.toByteArray()) }
-                val installedDigests = installed.signatures.orEmpty().map { certificateSha256(it.toByteArray()) }
-                val remoteSha = remoteDigests.firstOrNull { it == PRODUCTION_CERTIFICATE_SHA256.lowercase() } ?: remoteDigests.firstOrNull()
-                val installedSha = installedDigests.firstOrNull { it == PRODUCTION_CERTIFICATE_SHA256.lowercase() } ?: installedDigests.firstOrNull()
-                if (!remoteDigests.contains(PRODUCTION_CERTIFICATE_SHA256.lowercase())) CertificateCheck.Failure("Сертификат APK не является production-сертификатом", remoteSha, installedSha)
-                else if (!installedDigests.contains(PRODUCTION_CERTIFICATE_SHA256.lowercase())) CertificateCheck.Failure("Текущая версия приложения подписана другим сертификатом. Установите production-сборку перед OTA-обновлением.", remoteSha, installedSha)
-                else CertificateCheck.Success
-            }
-        }.getOrElse { CertificateCheck.Failure("Не удалось проверить сертификат подписи APK", null, null) }
-    }
-
-    private sealed interface CertificateCheck {
-        data object Success : CertificateCheck
-        data class Failure(val message: String, val remoteSha256: String?, val installedSha256: String?) : CertificateCheck
-    }
-
-    private fun certificateSha256(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-
-    private fun hasUniversalNativeLibraries(apkFile: File): Boolean = runCatching {
-        ZipFile(apkFile).use { zip ->
-            val required = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-            required.all { abi -> zip.entries().asSequence().any { entry -> entry.name.startsWith("lib/$abi/") && entry.name.endsWith(".so") } }
-        }
-    }.getOrDefault(false)
-
-    private fun readArchivePackageInfo(apkFile: File): PackageInfo? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            packageManager.getPackageArchiveInfo(
-                apkFile.absolutePath,
-                PackageManager.PackageInfoFlags.of(0L)
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
-        }
-    }
-
-    private fun readInstalledPackageInfo(): PackageInfo? {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageInfo(packageName, 0)
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun sha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
     private fun describeDownloadError(error: Exception): String = when (error) {
         is DownloadHttpException -> when (error.code) {
             404 -> "APK обновления не найден на сервере"
@@ -1240,11 +1024,6 @@ class AppUpdateService : Service() {
         CANCEL,
     }
 
-    private sealed interface VerificationResult {
-        data class Success(val sha256: String) : VerificationResult
-        data class Failure(val message: String) : VerificationResult
-    }
-
     private class DownloadHttpException(val code: Int, responseBody: String) :
         IOException("HTTP $code ${responseBody.take(160)}")
 
@@ -1254,7 +1033,7 @@ class AppUpdateService : Service() {
         private val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .followRedirects(true)
-                .followSslRedirects(true)
+                .followSslRedirects(false)
                 .retryOnConnectionFailure(true)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)

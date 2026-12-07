@@ -3,7 +3,8 @@ package com.wdtt.client.ui
 import com.wdtt.client.R
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -36,8 +37,9 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.outlined.DownloadForOffline
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.NotificationsNone
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Close
@@ -46,6 +48,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.automirrored.outlined.ArrowForwardIos
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -69,52 +72,59 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wdtt.client.PeerAddress
 import com.wdtt.client.ConnectionLifecycle
+import com.wdtt.client.TunnelControl
+import com.wdtt.client.connectionCancelRemainingMs
 import com.wdtt.client.ConnectionProgressManager
 import com.wdtt.client.HopletTheme
+
+
+
+
+import com.wdtt.client.ServerVkHashes
 import com.wdtt.client.SettingsStore
 import com.wdtt.client.TunnelManager
 import com.wdtt.client.TunnelService
 import com.wdtt.client.VkHashSourceResolver
 import com.wdtt.client.WDTTColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.wdtt.client.VkAccount
+import com.wdtt.client.VkAccountInfo
 import com.wdtt.client.VkAuthWebViewManager
-import com.wdtt.client.ManlCaptchaWebViewManager
 import kotlin.math.roundToInt
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.ui.draw.scale
 import com.wdtt.client.NotificationHelper
+import com.wdtt.client.HashCheckHelper
+import com.wdtt.client.HashCheckResult
 import com.wdtt.client.isNewerVersion
 import com.wdtt.client.isNewerRelease
 import com.wdtt.client.isProductionOtaRelease
@@ -131,9 +141,7 @@ import androidx.compose.ui.res.stringResource
 
 import java.net.HttpURLConnection
 import java.net.URL
-import org.json.JSONArray
 
-import com.wdtt.client.ServerVkHashes
 import com.wdtt.client.AdminSession
 import com.wdtt.client.PushRegistrationClient
 import org.json.JSONObject
@@ -150,16 +158,6 @@ import androidx.compose.ui.text.withStyle
 
 
 private const val WORKERS_PER_GROUP = 9
-
-/** Presentation-only mapping of the existing tunnel lifecycle to the main control. */
-private enum class ConnectionControlState {
-    READY,
-    CONNECTING,
-    CONNECTED,
-    DISCONNECTING,
-    ERROR,
-    DISABLED
-}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -214,10 +212,12 @@ fun SettingsTabContent(
 
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle()
     val isConnecting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
+    val isReconnecting by TunnelManager.isReconnecting.collectAsStateWithLifecycle()
     val connectedSinceMs by TunnelManager.connectedSinceMs.collectAsStateWithLifecycle()
     val tunnelStats by TunnelManager.stats.collectAsStateWithLifecycle()
     val activeWorkers by TunnelManager.activeWorkers.collectAsStateWithLifecycle()
     val connectionProgressState by ConnectionProgressManager.state.collectAsStateWithLifecycle()
+    val serviceAttemptStartedAt by TunnelManager.connectionAttemptStartedAt.collectAsStateWithLifecycle()
     val autoSwitchToLogs by settingsStore.autoSwitchToLogs.collectAsStateWithLifecycle(initialValue = true)
     val stopOnWifi by settingsStore.stopOnWifi.collectAsStateWithLifecycle(initialValue = false)
     val showSpeedGraph by settingsStore.showSpeedGraph.collectAsStateWithLifecycle(initialValue = true)
@@ -254,7 +254,6 @@ fun SettingsTabContent(
 
     var peerInput by rememberSaveable { mutableStateOf("") }
     var workersInput by rememberSaveable { mutableFloatStateOf(18f) }
-    var showHashesDialog by rememberSaveable { mutableStateOf(false) }
     var showLocalHashesDialog by rememberSaveable { mutableStateOf(false) }
     var autoCaptchaEnabled by rememberSaveable { mutableStateOf(true) }
     var useWVCaptcha by rememberSaveable { mutableStateOf(false) }
@@ -263,6 +262,7 @@ fun SettingsTabContent(
     var vkAccountAuth by rememberSaveable { mutableStateOf(false) }
     var vkAuthBusy by remember { mutableStateOf(false) }
     var vkLoggedIn by remember { mutableStateOf(false) }
+    var vkAccount by remember { mutableStateOf<VkAccount?>(null) }
     var manualPortsEnabled by rememberSaveable { mutableStateOf(false) }
     var serverDtlsPortInput by rememberSaveable { mutableStateOf("56000") }
     var serverWgPortInput by rememberSaveable { mutableStateOf("56001") }
@@ -271,7 +271,10 @@ fun SettingsTabContent(
     var transportMode by rememberSaveable { mutableStateOf(TransportMode.NORMAL) }
     var showAppSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var showGeneralSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    var generalSettingsPage by rememberSaveable { mutableStateOf(SettingsPage.GENERAL) }
     var isAdminMode by rememberSaveable { mutableStateOf(false) }
+    var adminServerEndpoint by remember { mutableStateOf<String?>(null) }
+    var serverListsPage by remember { mutableStateOf<ServerListsPage?>(null) }
     var showPinDialog by rememberSaveable { mutableStateOf(false) }
     var versionClickCount by rememberSaveable { mutableIntStateOf(0) }
     var aboutClickCount by remember { mutableIntStateOf(0) }
@@ -298,9 +301,13 @@ fun SettingsTabContent(
     val activeHashesRaw by settingsStore.vkHashes.collectAsStateWithLifecycle(initialValue = "")
     val localHashesRaw by settingsStore.localVkHashes.collectAsStateWithLifecycle(initialValue = "")
     val serverVkHashesCache by settingsStore.serverVkHashesCache.collectAsStateWithLifecycle(initialValue = "")
-    val vkHashSource by settingsStore.vkHashSource.collectAsStateWithLifecycle(
-        initialValue = SettingsStore.VK_HASH_SOURCE_SERVER
-    )
+    val vkHashSource by settingsStore.vkHashSource.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_CALL_SOURCE)
+    val vkTeamsCreds by settingsStore.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
+    val vkWorkerAccounts by settingsStore.vkWorkerAccounts.collectAsStateWithLifecycle(initialValue = false)
+    val useVkAccountForTunnel = !vkTeamsCreds && vkAccountAuth
+    LaunchedEffect(vkLoggedIn, useVkAccountForTunnel) {
+        vkAccount = if (vkLoggedIn && useVkAccountForTunnel) VkAccountInfo.current(context) else null
+    }
     val localUniqueHashes = remember(localHashesRaw) {
         localHashesRaw.split(Regex("[,\\s\\n]+"))
             .filter { it.isNotBlank() && it.length >= 16 }
@@ -320,11 +327,11 @@ fun SettingsTabContent(
             .filter { it.isNotBlank() && it.length >= 16 }
             .distinct()
     }
-    val sourceFilledHashCount = sourceUniqueHashes.size
-    val dynamicMaxWorkers = remember(sourceFilledHashCount, vkAccountAuth) {
-        if (vkAccountAuth) SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
-        else SettingsStore.maxAnonymousWorkers(sourceFilledHashCount.coerceAtLeast(1)).toFloat()
-    }
+    val dynamicMaxWorkers = when {
+        vkTeamsCreds -> SettingsStore.TEAMS_MAX_WORKERS
+        useVkAccountForTunnel -> SettingsStore.VK_ACCOUNT_MAX_WORKERS
+        else -> SettingsStore.maxAnonymousWorkers(sourceUniqueHashes.size)
+    }.toFloat()
 
     val vkAnonPath by settingsStore.vkAnonPath.collectAsStateWithLifecycle(initialValue = "vkcalls")
     val goDnsPreset by settingsStore.goDnsPreset.collectAsStateWithLifecycle(initialValue = "yandex")
@@ -342,7 +349,7 @@ fun SettingsTabContent(
     }
 
 
-    val currentWorkers = if (vkAccountAuth) {
+    val currentWorkers = if (useVkAccountForTunnel) {
         workersInput.coerceIn(1f, dynamicMaxWorkers)
     } else {
         workersInput.coerceIn(WORKERS_PER_GROUP.toFloat(), dynamicMaxWorkers)
@@ -399,11 +406,12 @@ fun SettingsTabContent(
         val initialHashesList = workerLimitHashes.split(Regex("[,\\s\\n]+"))
             .filter { it.isNotBlank() && it.length >= 16 }
             .distinct()
-        val initialHashesCount = initialHashesList.size.coerceAtLeast(1)
-        workersInput = roundToGroup(
-            workers.toFloat(),
-            SettingsStore.maxAnonymousWorkers(initialHashesCount).toFloat()
-        )
+        val teamsAtStart = settingsStore.vkTeamsCreds.first()
+        workersInput = when {
+            teamsAtStart -> SettingsStore.teamsWorkers(workers).toFloat()
+            vkAuthMode == "account" -> workers.coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS).toFloat()
+            else -> roundToGroup(workers.toFloat(), SettingsStore.maxAnonymousWorkers(initialHashesList.size).toFloat())
+        }
         portInput = port.toString()
         manualPortsEnabled = manualPorts
         serverDtlsPortInput = (embeddedPort ?: serverDtlsPort).toString()
@@ -449,7 +457,7 @@ fun SettingsTabContent(
         }
     }
 
-    LaunchedEffect(currentProfileId, savedPeer, savedWorkers, savedListenPort, vkAccountAuth, sourceHashesForWorkerLimit) {
+    LaunchedEffect(currentProfileId, savedPeer, savedWorkers, savedListenPort, useVkAccountForTunnel, dynamicMaxWorkers) {
         if (currentProfileId.isBlank()) return@LaunchedEffect
         if (savedPeer.isNotBlank()) {
             peerInput = PeerAddress.host(savedPeer)
@@ -462,13 +470,7 @@ fun SettingsTabContent(
             }
         }
         portInput = savedListenPort.toString()
-        val hashesCount = sourceHashesForWorkerLimit.split(",").filter { it.isNotBlank() }.size.coerceAtLeast(1)
-        val maxW = if (vkAccountAuth) {
-            SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
-        } else {
-            SettingsStore.maxAnonymousWorkers(hashesCount).toFloat()
-        }
-        workersInput = roundToGroup(savedWorkers.toFloat(), maxW, vkAccountAuth)
+        workersInput = roundToGroup(savedWorkers.toFloat(), dynamicMaxWorkers, useVkAccountForTunnel)
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -563,12 +565,14 @@ fun SettingsTabContent(
             val hashes = activeHashesForPersistence(activeHashesOverride)
             val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
             val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = if (vkAccountAuth) {
+            val maxW = if (useVkAccountForTunnel) {
                 SettingsStore.VK_ACCOUNT_MAX_WORKERS
+            } else if (vkTeamsCreds) {
+                SettingsStore.TEAMS_MAX_WORKERS
             } else {
                 SettingsStore.maxAnonymousWorkers(hashesCount)
             }
-            val finalWorkers = if (vkAccountAuth) {
+            val finalWorkers = if (useVkAccountForTunnel) {
                 workersInput.toInt().coerceIn(1, maxW)
             } else {
                 workersInput.toInt().coerceIn(9, maxW)
@@ -599,12 +603,14 @@ fun SettingsTabContent(
             val hashes = activeHashesForPersistence()
             val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
             val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = if (vkAccountAuth) {
+            val maxW = if (useVkAccountForTunnel) {
                 SettingsStore.VK_ACCOUNT_MAX_WORKERS
+            } else if (vkTeamsCreds) {
+                SettingsStore.TEAMS_MAX_WORKERS
             } else {
                 SettingsStore.maxAnonymousWorkers(hashesCount)
             }
-            val finalWorkers = if (vkAccountAuth) {
+            val finalWorkers = if (useVkAccountForTunnel) {
                 workersInput.toInt().coerceIn(1, maxW)
             } else {
                 workersInput.toInt().coerceIn(9, maxW)
@@ -701,22 +707,30 @@ fun SettingsTabContent(
     }
 
     val isPeerValid = peerInput.isNotBlank()
-    val isHashesValid = if (vkHashSource == SettingsStore.VK_HASH_SOURCE_LOCAL) {
-        combinedLocalHashes.isNotBlank()
-    } else {
-        true
+    val relaySettingsValid = when {
+        vkTeamsCreds -> true
+        vkHashSource == SettingsStore.VK_HASH_SOURCE_LOCAL -> combinedLocalHashes.isNotBlank() && !hasLocalHashErrors
+        else -> true
     }
-    val isValid = isPeerValid &&
-        isHashesValid &&
-        savedConnectionPassword.isNotBlank() &&
-        !(vkHashSource == SettingsStore.VK_HASH_SOURCE_LOCAL && hasLocalHashErrors)
+    val isValid = isPeerValid && relaySettingsValid && savedConnectionPassword.isNotBlank()
     val effectiveServerDtlsPort = if (manualPortsEnabled) serverDtlsPortInput.toIntOrNull()?.coerceIn(1, 65535) ?: 56000 else 56000
     val effectiveServerWgPort = if (manualPortsEnabled) serverWgPortInput.toIntOrNull()?.coerceIn(1, 65535) ?: 56001 else 56001
     val effectiveServerDirectPort = if (manualPortsEnabled) serverDirectPortInput.toIntOrNull()?.coerceIn(1, 65535) ?: 56002 else 56002
     val effectiveLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
-    var pendingStartAfterVpnPermission by remember { mutableStateOf(false) }
+    var pendingStartAfterVpnPermission by rememberSaveable { mutableStateOf(false) }
+    var vpnPermissionInFlight by rememberSaveable { mutableStateOf(false) }
+    var localAttemptStartedAt by rememberSaveable { mutableStateOf<Long?>(null) }
+    var preparationJob by remember { mutableStateOf<Job?>(null) }
+    val preparingConnection = preparationJob?.isActive == true
+    val attemptStartedAt = if (pendingStartAfterVpnPermission || preparingConnection) {
+        localAttemptStartedAt
+    } else {
+        serviceAttemptStartedAt
+    }
 
     fun startTunnelService() {
+        if (preparationJob?.isActive == true || TunnelManager.enabled.value || TunnelManager.isConnecting.value) return
+        val startedAt = localAttemptStartedAt ?: return
         val effectiveCaptchaMode = if (autoCaptchaEnabled) "auto" else if (useWVCaptcha) "wv" else "rjs"
         val effectiveCaptchaSolveMethod = if (!autoCaptchaEnabled && effectiveCaptchaMode == "wv" && isManualMode) "manual" else "auto"
         val host = PeerAddress.host(peerInput.trim())
@@ -725,7 +739,8 @@ fun SettingsTabContent(
                 effectiveServerDirectPort == effectiveServerWgPort
             )
         ) {
-            Toast.makeText(context, "Direct port must differ from DTLS/WG", Toast.LENGTH_SHORT).show()
+            localAttemptStartedAt = null
+            ConnectionProgressManager.failCurrent("Порт Direct должен отличаться от портов DTLS и WireGuard")
             return
         }
         val peerPort = when {
@@ -735,166 +750,126 @@ fun SettingsTabContent(
         }
         val peerForTunnel = PeerAddress.ensurePort(host, peerPort)
         saveJob?.cancel()
-        scope.launch {
-            // Получаем серверный статус до запуска транспорта: истёкшая,
-            // заблокированная подписка и достигнутый лимит устройств не должны
-            // приводить к бессмысленному старту TunnelManager.
-            val subscriptionError = withContext(Dispatchers.IO) {
-                try {
-                    val deviceId = android.provider.Settings.Secure.getString(
-                        context.contentResolver,
-                        android.provider.Settings.Secure.ANDROID_ID
-                    ) ?: "unknown"
-                    val device = java.net.URLEncoder.encode(deviceId, "UTF-8")
-                    val endpoint = PeerAddress.httpEndpoint(host, effectiveServerDtlsPort)
-                    val conn = (URL("http://$endpoint/api/profile/status")
-                        .openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        connectTimeout = 2500
-                        readTimeout = 2500
-                        useCaches = false
-                        doOutput = true
-                        setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-                    }
-                    try {
-                        val postData = "password=${java.net.URLEncoder.encode(savedConnectionPassword, "UTF-8")}&device_id=$device"
-                        conn.outputStream.use { it.write(postData.toByteArray(Charsets.UTF_8)) }
-                        if (conn.responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
-                            "Подписка не найдена или больше недействительна. Свяжитесь с администратором."
-                        } else if (conn.responseCode != 200) {
-                            null // Сетевую недоступность оставляем TunnelManager.
-                        } else {
-                            val json = conn.inputStream.bufferedReader().use { it.readText() }
-                            when (json.let { JSONObject(it).optString("subscription_status", "active") }) {
-                                "expired" -> "Подписка истекла. Продлите её через администратора."
-                                "blocked" -> "Подписка заблокирована. Свяжитесь с администратором."
-                                else -> {
-                                    val obj = JSONObject(json)
-                                    val max = obj.optInt("max_devices", 1).coerceAtLeast(1)
-                                    val bound = obj.optInt("bound_devices", 0)
-                                    val current = obj.optBoolean("is_current_bound", false)
-                                    val isMainPassword = obj.optBoolean("is_main_password", false)
-                                    if (!isMainPassword && bound >= max && !current) {
-                                        "Достигнут лимит устройств: $bound/$max. Освободите устройство."
-                                    } else null
-                                }
-                            }
-                        }
-                    } finally {
-                        conn.disconnect()
-                    }
-                } catch (_: Exception) {
-                    null
-                }
-            }
-            if (subscriptionError != null) {
-                Toast.makeText(context, subscriptionError, Toast.LENGTH_LONG).show()
-                return@launch
-            }
-            val effectiveVkAnonPath = SettingsStore.resolveVkAnonPath(context)
-            val resolvedHashes = VkHashSourceResolver.resolveForConnection(
-                context = context,
-                settingsStore = settingsStore,
-                // /api/vkhashes is served by the HTTP control API on the
-                // DTLS/control port, never by the transport-specific RAW port.
-                // peerForTunnel is intentionally used only for the Go client.
-                peer = host,
-            )
-            val finalHashes = resolvedHashes.hashes
-            if (finalHashes.isBlank()) {
-                val message = if (resolvedHashes.source == SettingsStore.VK_HASH_SOURCE_SERVER) {
-                    android.util.Log.e(
-                        "VKHASH",
-                        "UI connect aborted: resolved server VK hashes are blank, peer=$peerForTunnel, source=${resolvedHashes.source}"
-                    )
-                    resolvedHashes.errorMessage ?: "Не удалось получить серверные VK hash"
-                } else {
-                    resolvedHashes.errorMessage ?: "Локальные VK hash не заданы"
-                }
-                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            val hashesList = finalHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
-            val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = if (vkAccountAuth) {
-                SettingsStore.VK_ACCOUNT_MAX_WORKERS
-            } else {
-                SettingsStore.maxAnonymousWorkers(hashesCount)
-            }
-            val finalWorkers = if (vkAccountAuth) {
-                workersInput.toInt().coerceIn(1, maxW)
-            } else {
-                workersInput.toInt().coerceIn(9, maxW)
-            }
-
-            settingsStore.save(
-                host,
-                finalHashes,
-                "",
-                finalWorkers,
-                "udp",
-                effectiveLocalPort,
-                sniInput,
-                false,
-                transportMode = transportMode
-            )
-            settingsStore.saveTransportMode(transportMode)
-            settingsStore.savePorts(
-                effectiveServerDtlsPort,
-                effectiveServerWgPort,
-                effectiveServerDirectPort,
-                if (manualPortsEnabled) serverRawPortInput.toIntOrNull()?.coerceIn(1, 65535) ?: 56003 else 56003,
-                effectiveLocalPort
-            )
-            android.util.Log.d("VKHASH", "settingsStore.save OK")
-
-            settingsStore.saveCaptchaMode(effectiveCaptchaMode)
-            settingsStore.saveCaptchaSolveMethod(effectiveCaptchaSolveMethod)
-            settingsStore.saveVkAnonPath(effectiveVkAnonPath)
-
-            val effectiveGoDns = try {
-                settingsStore.resolveGoDnsArg()
-            } catch (e: Exception) {
-                android.util.Log.e("VKHASH", "resolveGoDnsArg failed", e)
-                ""
-            }
-
-            android.util.Log.d("VKHASH", "resolveGoDnsArg OK")
-
-
-            val intent = Intent(context, TunnelService::class.java).apply {
-                action = "START"
-                putExtra("peer", peerForTunnel)
-                putExtra("vk_hashes", finalHashes)
-                putExtra("vk_hash_source", resolvedHashes.source)
-                putExtra("server_hash_fallback_cache", resolvedHashes.serverCacheFallbackHashes)
-                putExtra("server_hashes_fresh_from_api", resolvedHashes.serverHashesFetchedFreshFromApi)
-                putExtra("server_hashes_used_cache", resolvedHashes.usedServerCache)
-                putExtra("secondary_vk_hash", "")
-                putExtra("workers_per_hash", finalWorkers)
-                putExtra("port", effectiveLocalPort)
-                putExtra("sni", sniInput)
-                putExtra("connection_password", savedConnectionPassword)
-                putExtra("captcha_mode", effectiveCaptchaMode)
-                putExtra("captcha_solve_method", effectiveCaptchaSolveMethod)
-                putExtra("vk_auth_mode", if (vkAccountAuth) "account" else "anonymous")
-                putExtra("vk_anon_path", effectiveVkAnonPath)
-                putExtra("go_dns_arg", effectiveGoDns)
-                putExtra("obfs_mode", obfsMode)
-                putExtra("transport_mode", transportMode.toPersistedValue())
-            }
-            android.util.Log.d("VKHASH", "Intent created")
-
+        preparationJob = scope.launch {
             try {
-                if (Build.VERSION.SDK_INT >= 26)
-                    context.startForegroundService(intent)
-                else
-                    context.startService(intent)
+                val teamsForStart = settingsStore.vkTeamsCreds.first()
+                val effectiveVkAnonPath = SettingsStore.resolveVkAnonPath(context)
+                val resolvedHashes = if (teamsForStart) null else VkHashSourceResolver.resolveForConnection(
+                    context = context,
+                    settingsStore = settingsStore,
+                    // /api/vkhashes is served by the HTTP control API on the
+                    // DTLS/control port, never by the transport-specific RAW port.
+                    // peerForTunnel is intentionally used only for the Go client.
+                    peer = host,
+                )
+                val finalHashes = resolvedHashes?.hashes.orEmpty()
+                val useVkAccount = !teamsForStart && vkAccountAuth
+                if (resolvedHashes != null && finalHashes.isBlank()) {
+                    val message = if (resolvedHashes.source == SettingsStore.VK_HASH_SOURCE_SERVER) {
+                        android.util.Log.e(
+                            "VKHASH",
+                            "UI connect aborted: resolved server VK hashes are blank, peer=$peerForTunnel, source=${resolvedHashes.source}"
+                        )
+                        resolvedHashes.errorMessage ?: "Не удалось получить серверные VK hash"
+                    } else {
+                        resolvedHashes.errorMessage ?: "Локальные VK hash не заданы"
+                    }
+                    ensureActive()
+                    ConnectionProgressManager.failCurrent(message)
+                    return@launch
+                }
+                val hashesList = finalHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
+                val hashesCount = hashesList.size.coerceAtLeast(1)
+                val maxW = when {
+                    teamsForStart -> SettingsStore.TEAMS_MAX_WORKERS
+                    useVkAccount -> SettingsStore.VK_ACCOUNT_MAX_WORKERS
+                    else -> SettingsStore.maxAnonymousWorkers(hashesCount)
+                }
+                val finalWorkers = if (teamsForStart) {
+                    SettingsStore.teamsWorkers(workersInput.toInt())
+                } else if (useVkAccount) {
+                    workersInput.toInt().coerceIn(1, maxW)
+                } else {
+                    workersInput.toInt().coerceIn(9, maxW)
+                }
 
-                android.util.Log.d("VKHASH", "TunnelService started")
+                settingsStore.save(
+                    host,
+                    if (teamsForStart) settingsStore.vkHashes.first() else finalHashes,
+                    "",
+                    finalWorkers,
+                    "udp",
+                    effectiveLocalPort,
+                    sniInput,
+                    false,
+                    transportMode = transportMode
+                )
+                settingsStore.saveTransportMode(transportMode)
+                settingsStore.savePorts(
+                    effectiveServerDtlsPort,
+                    effectiveServerWgPort,
+                    effectiveServerDirectPort,
+                    if (manualPortsEnabled) serverRawPortInput.toIntOrNull()?.coerceIn(1, 65535) ?: 56003 else 56003,
+                    effectiveLocalPort
+                )
+                android.util.Log.d("VKHASH", "settingsStore.save OK")
 
+                settingsStore.saveCaptchaMode(effectiveCaptchaMode)
+                settingsStore.saveCaptchaSolveMethod(effectiveCaptchaSolveMethod)
+                settingsStore.saveVkAnonPath(effectiveVkAnonPath)
+
+                val effectiveGoDns = try {
+                    settingsStore.resolveGoDnsArg()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.e("VKHASH", "resolveGoDnsArg failed", e)
+                    ""
+                }
+
+                android.util.Log.d("VKHASH", "resolveGoDnsArg OK")
+
+
+                val intent = Intent(context, TunnelService::class.java).apply {
+                    action = "START"
+                    putExtra("peer", peerForTunnel)
+                    if (resolvedHashes != null) {
+                        putExtra("vk_hashes", finalHashes)
+                        putExtra("vk_hash_source", resolvedHashes.source)
+                        putExtra("server_hash_fallback_cache", resolvedHashes.serverCacheFallbackHashes)
+                        putExtra("server_hashes_fresh_from_api", resolvedHashes.serverHashesFetchedFreshFromApi)
+                        putExtra("server_hashes_used_cache", resolvedHashes.usedServerCache)
+                    }
+                    putExtra("secondary_vk_hash", "")
+                    putExtra("workers_per_hash", finalWorkers)
+                    putExtra("port", effectiveLocalPort)
+                    putExtra("sni", sniInput)
+                    putExtra("connection_password", savedConnectionPassword)
+                    putExtra("captcha_mode", effectiveCaptchaMode)
+                    putExtra("captcha_solve_method", effectiveCaptchaSolveMethod)
+                    putExtra("vk_auth_mode", if (teamsForStart) SettingsStore.VK_AUTH_TEAMS else if (useVkAccount) "account" else "anonymous")
+                    putExtra("vk_anon_path", effectiveVkAnonPath)
+                    putExtra("go_dns_arg", effectiveGoDns)
+                    putExtra("obfs_mode", obfsMode)
+                    putExtra("transport_mode", transportMode.toPersistedValue())
+                }
+                ensureActive()
+                if (localAttemptStartedAt != startedAt) return@launch
+                TunnelManager.beginConnecting(startedAtMs = startedAt)
+                context.startForegroundService(intent)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                android.util.Log.e("VKHASH", e.stackTraceToString())
+                android.util.Log.e("VKHASH", "Не удалось запустить туннель", e)
+                if (localAttemptStartedAt == startedAt) {
+                    if (TunnelManager.enabled.value) TunnelManager.stop(force = true)
+                    ConnectionProgressManager.failCurrent("Не удалось запустить подключение")
+                }
+            } finally {
+                if (localAttemptStartedAt == startedAt) {
+                    preparationJob = null
+                    localAttemptStartedAt = null
+                }
             }
         }
     }
@@ -902,24 +877,54 @@ fun SettingsTabContent(
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
+        vpnPermissionInFlight = false
         if (pendingStartAfterVpnPermission) {
             pendingStartAfterVpnPermission = false
             if (VpnService.prepare(context) == null) {
                 startTunnelService()
             } else {
-                Toast.makeText(context, "VPN-разрешение не выдано", Toast.LENGTH_SHORT).show()
+                localAttemptStartedAt = null
+                ConnectionProgressManager.failCurrent("VPN-разрешение не выдано")
             }
         }
     }
 
     fun requestVpnAndStart() {
+        if (vpnPermissionInFlight || preparationJob?.isActive == true || TunnelManager.enabled.value) return
+        ConnectionProgressManager.resetToWaiting()
+        localAttemptStartedAt = SystemClock.elapsedRealtime()
         (context as? com.wdtt.client.MainActivity)?.requestNotificationPermissionIfNeeded()
         val vpnIntent = VpnService.prepare(context)
         if (vpnIntent != null) {
             pendingStartAfterVpnPermission = true
-            vpnPermissionLauncher.launch(vpnIntent)
+            vpnPermissionInFlight = true
+            try {
+                vpnPermissionLauncher.launch(vpnIntent)
+            } catch (e: Exception) {
+                pendingStartAfterVpnPermission = false
+                vpnPermissionInFlight = false
+                localAttemptStartedAt = null
+                ConnectionProgressManager.failCurrent("Не удалось запросить разрешение VPN")
+            }
         } else {
             startTunnelService()
+        }
+    }
+
+    fun cancelPendingConnection(startedAt: Long) {
+        if (startedAt != (localAttemptStartedAt ?: TunnelManager.connectionAttemptStartedAt.value) ||
+            connectionCancelRemainingMs(startedAt, SystemClock.elapsedRealtime()) > 0L ||
+            TunnelManager.running.value ||
+            ConnectionProgressManager.state.value.lifecycle == ConnectionLifecycle.ERROR
+        ) return
+
+        ConnectionProgressManager.markDisconnecting(showWhileIdle = true)
+        pendingStartAfterVpnPermission = false
+        localAttemptStartedAt = null
+        preparationJob?.cancel()
+        preparationJob = null
+        if (TunnelManager.enabled.value) {
+            TunnelControl.stop(context)
         }
     }
 
@@ -1144,71 +1149,53 @@ fun SettingsTabContent(
 
     @Composable
     fun VkHashSourceSettingsSection() {
-        val localCount = localUniqueHashes.size
-        val serverCount = serverVkHashesCache.split(Regex("[,\\s\\n]+")).count { it.isNotBlank() }
-
+        val local = vkHashSource == SettingsStore.VK_HASH_SOURCE_LOCAL
+        val count = if (local) localUniqueHashes.size else serverVkHashesCache
+            .split(',').count { it.isNotBlank() }
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                "VK Hash Source",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                "Выберите источник VK hash для следующего подключения.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            SingleChoiceSegmentedButtonRow(
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                listOf(
-                    SettingsStore.VK_HASH_SOURCE_SERVER to "SERVER",
-                    SettingsStore.VK_HASH_SOURCE_LOCAL to "LOCAL",
-                ).forEachIndexed { index, (value, title) ->
-                    SegmentedButton(
-                        selected = vkHashSource == value,
-                        onClick = {
-                            scope.launch {
-                                settingsStore.saveVkHashSource(value)
-                            }
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(
-                            index = index,
-                            count = 2
+            InvitationSourcePicker(
+                local = local,
+                enabled = !tunnelBusy,
+                onChange = { useLocal ->
+                    scope.launch {
+                        settingsStore.saveCallSource(
+                            if (useLocal) SettingsStore.VK_HASH_SOURCE_LOCAL
+                            else SettingsStore.VK_HASH_SOURCE_SERVER
                         )
-                    ) {
-                        Text(title)
-                    }
-                }
-            }
-            Text(
-                text = if (vkHashSource == SettingsStore.VK_HASH_SOURCE_LOCAL) {
-                    if (localCount > 0) {
-                        "Сейчас будут использованы локальные hash. Сохранено: $localCount."
-                    } else {
-                        "Сейчас выбран LOCAL, но локальные hash ещё не заданы."
-                    }
-                } else {
-                    if (serverCount > 0) {
-                        "Сейчас будут использованы серверные hash. Последний полученный набор: $serverCount."
-                    } else {
-                        "Сейчас будут использованы серверные hash. Локальные хранятся отдельно."
                     }
                 },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            OutlinedButton(
-                onClick = { showLocalHashesDialog = true },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text("Локальные VK Hash")
-            }
             Text(
-                "Локальные hash сохраняются отдельно и не изменяют серверные.",
+                if (local) "Локальных хешей: $count"
+                else if (count > 0) "Сохранено с сервера: $count"
+                else "Список загружается с сервера при подключении",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (local) {
+                OutlinedButton(
+                    onClick = { showLocalHashesDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("Локальные хеши")
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun CallProviderPicker() {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("VK Teams")
+            Switch(
+                checked = vkTeamsCreds,
+                enabled = !tunnelBusy,
+                onCheckedChange = { enabled -> scope.launch { settingsStore.saveVkTeamsCreds(enabled) } },
             )
         }
     }
@@ -1246,6 +1233,9 @@ fun SettingsTabContent(
             }
 
             if (vkAccountAuth) {
+                VkWorkerAccountsSettings(settingsStore, enabled = !tunnelBusy && !vkAuthBusy)
+            }
+            if (vkAccountAuth && !vkWorkerAccounts) {
                 Button(
                     onClick = {
                         scope.launch {
@@ -1256,7 +1246,7 @@ fun SettingsTabContent(
                                     vkLoggedIn = true
                                     Toast.makeText(
                                         context,
-                                        "Вход в VK выполнен",
+                                        vkAccount?.let { "${it.name.ifBlank { "VK" }} · id${it.id}" } ?: "Вход в VK выполнен",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }.onFailure {
@@ -1298,6 +1288,14 @@ fun SettingsTabContent(
                             fontWeight = FontWeight.Medium
                         )
                     }
+                    OutlinedButton(
+                        onClick = {
+                            VkAuthWebViewManager.clearVkAuthCookies()
+                            vkAccount = null
+                            vkLoggedIn = false
+                        },
+                        enabled = !tunnelBusy && !vkAuthBusy,
+                    ) { Text("Выйти из аккаунта VK") }
                 } else {
                     Row(
                         modifier = Modifier
@@ -1501,43 +1499,44 @@ fun SettingsTabContent(
                 color = MaterialTheme.colorScheme.primary
             )
 
-            VkHashSourceSettingsSection()
-            VkConnectionSettingsSection()
-            GoDnsSettingsSection(
-                goDnsPreset = goDnsPreset,
-                goDnsCustomInput = goDnsCustomInput,
-                goDnsDohCustomInput = goDnsDohCustomInput,
-                tunnelBusy = tunnelBusy,
-                onPresetChange = { preset ->
-                    scope.launch {
-                        settingsStore.saveGoDns(
-                            preset = preset,
-                            custom = goDnsCustomInput,
-                            dohCustom = goDnsDohCustomInput,
-                        )
-                    }
-                },
-                onCustomChange = { value ->
-                    goDnsCustomInput = value
-                    scope.launch {
-                        settingsStore.saveGoDns(
-                            preset = goDnsPreset,
-                            custom = goDnsCustomInput,
-                            dohCustom = goDnsDohCustomInput,
-                        )
-                    }
-                },
-                onDohCustomChange = { value ->
-                    goDnsDohCustomInput = value
-                    scope.launch {
-                        settingsStore.saveGoDns(
-                            preset = goDnsPreset,
-                            custom = goDnsCustomInput,
-                            dohCustom = goDnsDohCustomInput,
-                        )
-                    }
-                },
-            )
+            run {
+                GoDnsSettingsSection(
+                    goDnsPreset = goDnsPreset,
+                    goDnsCustomInput = goDnsCustomInput,
+                    goDnsDohCustomInput = goDnsDohCustomInput,
+                    probeHost = if (vkTeamsCreds) "u.myteam.vmailru.net" else "login.vk.ru",
+                    tunnelBusy = tunnelBusy,
+                    onPresetChange = { preset ->
+                        scope.launch {
+                            settingsStore.saveGoDns(
+                                preset = preset,
+                                custom = goDnsCustomInput,
+                                dohCustom = goDnsDohCustomInput,
+                            )
+                        }
+                    },
+                    onCustomChange = { value ->
+                        goDnsCustomInput = value
+                        scope.launch {
+                            settingsStore.saveGoDns(
+                                preset = goDnsPreset,
+                                custom = goDnsCustomInput,
+                                dohCustom = goDnsDohCustomInput,
+                            )
+                        }
+                    },
+                    onDohCustomChange = { value ->
+                        goDnsDohCustomInput = value
+                        scope.launch {
+                            settingsStore.saveGoDns(
+                                preset = goDnsPreset,
+                                custom = goDnsCustomInput,
+                                dohCustom = goDnsDohCustomInput,
+                            )
+                        }
+                    },
+                )
+            }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -1546,7 +1545,7 @@ fun SettingsTabContent(
                     fontWeight = FontWeight.Medium
                 )
                 Text(
-                    "RTP-пакеты под аудио (OPUS) или видео (H.264) звонок VK. Сервер подстраивается под выбранный режим.",
+                    "Профиль RTP-пакетов туннеля.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1554,7 +1553,7 @@ fun SettingsTabContent(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf("audio" to "Аудио", "video" to "Видео").forEach { (mode, label) ->
+                    listOf("audio" to "Аудио", "video" to "Видео", "unified" to "Голос + видео").forEach { (mode, label) ->
                         FilterChip(
                             selected = obfsMode == mode,
                             onClick = {
@@ -1582,7 +1581,10 @@ fun SettingsTabContent(
     @Composable
     fun GeneralSettingsEntryCard() {
         AppSectionCard(
-            modifier = Modifier.clickable { showGeneralSettingsDialog = true },
+            modifier = Modifier.clickable {
+                generalSettingsPage = SettingsPage.GENERAL
+                showGeneralSettingsDialog = true
+            },
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(0.dp),
             color = AppCardDefaults.containerColor(),
@@ -1638,11 +1640,14 @@ fun SettingsTabContent(
 
     if (showPinDialog) {
         var pin by rememberSaveable { mutableStateOf("") }
+        var signingIn by remember { mutableStateOf(false) }
 
         HopletAlertDialog(
             onDismissRequest = {
-                showPinDialog = false
-                pin = ""
+                if (!signingIn) {
+                    showPinDialog = false
+                    pin = ""
+                }
             },
             title = {
                 HopletSectionTitle("Вход администратора")
@@ -1654,6 +1659,7 @@ fun SettingsTabContent(
                         if (it.length <= 12) pin = it
                     },
                     singleLine = true,
+                    enabled = !signingIn,
                     modifier = Modifier.fillMaxWidth(),
                     label = {
                         Text("PIN")
@@ -1665,35 +1671,49 @@ fun SettingsTabContent(
             confirmButton = {
                 HopletPrimaryButton(
                     onClick = {
+                        if (peerInput.isBlank()) {
+                            Toast.makeText(context, "Укажите адрес сервера", Toast.LENGTH_SHORT).show()
+                            return@HopletPrimaryButton
+                        }
+                        val endpoint = PeerAddress.httpEndpoint(peerInput, effectiveServerDtlsPort)
+                        val password = pin
+                        signingIn = true
                         scope.launch(Dispatchers.IO) {
                             try {
-                                val url = URL("http://${PeerAddress.httpEndpoint(peerInput, effectiveServerDtlsPort)}/api/admin/login")
+                                val url = URL("https://$endpoint/api/admin/login")
 
                                 val conn = url.openConnection() as HttpURLConnection
                                 conn.requestMethod = "POST"
+                                conn.instanceFollowRedirects = false
                                 conn.doOutput = true
                                 conn.connectTimeout = 5000
                                 conn.readTimeout = 5000
                                 conn.setRequestProperty("Content-Type", "application/json")
 
                                 val body = JSONObject().apply {
-                                    put("password", pin)
+                                    put("password", password)
                                 }
 
-                                OutputStreamWriter(conn.outputStream).use {
-                                    it.write(body.toString())
+                                val json = try {
+                                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+                                        it.write(body.toString())
+                                    }
+                                    val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+                                    stream?.bufferedReader()?.use { JSONObject(it.readText()) }
+                                        ?: throw java.io.IOException("Недоступен вход администратора")
+                                } finally {
+                                    conn.disconnect()
                                 }
-
-                                val response = conn.inputStream.bufferedReader().readText()
-                                val json = JSONObject(response)
 
                                 withContext(Dispatchers.Main) {
                                     if (json.optBoolean("success")) {
                                         val token = json.getString("token")
 
                                         AdminSession.saveToken(context, token)
+                                        adminServerEndpoint = endpoint
                                         isAdminMode = true
                                         showPinDialog = false
+                                        serverListsPage = ServerListsPage.PICKER
 
                                         Toast.makeText(
                                             context,
@@ -1709,8 +1729,8 @@ fun SettingsTabContent(
                                     }
                                 }
 
-                                conn.disconnect()
-
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 withContext(Dispatchers.Main) {
                                     Toast.makeText(
@@ -1719,12 +1739,15 @@ fun SettingsTabContent(
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
+                            } finally {
+                                withContext(Dispatchers.Main) { signingIn = false }
                             }
                         }
                     },
+                    enabled = pin.isNotBlank() && !signingIn,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Войти")
+                    Text(if (signingIn) "Входим…" else "Войти")
                 }
             }
         )
@@ -1852,9 +1875,9 @@ fun SettingsTabContent(
             hash3 = localParts.getOrElse(2) { "" },
             hash4 = localParts.getOrElse(3) { "" },
             captchaMode = captchaModeForCheck,
+            useVkAccount = vkAccountAuth,
             vkAnonPath = vkAnonPath,
             goDnsArg = goDnsArgForCheck,
-            preferServerHashesForCheck = false,
             onSave = { h1, h2, h3, h4 ->
                 val cleaned1 = stripVkUrlStatic(h1)
                 val cleaned2 = stripVkUrlStatic(h2)
@@ -1864,12 +1887,6 @@ fun SettingsTabContent(
 
                 scope.launch {
                     settingsStore.saveLocalVkHashes(combined)
-
-                    val newHashCount = combined.split(",").filter { it.isNotBlank() && it.length >= 16 }.size.coerceAtLeast(1)
-                    val newMax = SettingsStore.maxAnonymousWorkers(newHashCount)
-                    if (!vkAccountAuth && workersInput > newMax) {
-                        workersInput = newMax.toFloat()
-                    }
 
                     if (vkHashSource == SettingsStore.VK_HASH_SOURCE_LOCAL) {
                         saveTunnelSettingsNow(activeHashesOverride = combined) {
@@ -1884,8 +1901,41 @@ fun SettingsTabContent(
         )
     }
 
-    if (showHashesDialog) {
-        val activeParts = activeHashesRaw.split(Regex("[,\\s\\n]+")).filter { it.isNotEmpty() }
+    val adminEndpoint = adminServerEndpoint
+    val serverAdminToken = if (serverListsPage != null) AdminSession.getToken(context).orEmpty() else ""
+    if (serverListsPage == ServerListsPage.PICKER && adminEndpoint != null && serverAdminToken.isNotBlank()) {
+        HopletAlertDialog(
+            onDismissRequest = { serverListsPage = null },
+            title = { HopletSectionTitle("Серверные списки") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(adminEndpoint, style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(
+                        onClick = { serverListsPage = ServerListsPage.VK },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Хеши VK") }
+
+                }
+            },
+            confirmButton = { TextButton(onClick = { serverListsPage = null }) { Text("Закрыть") } },
+        )
+    }
+
+    if (serverListsPage == ServerListsPage.VK && adminEndpoint != null && serverAdminToken.isNotBlank()) {
+        val closeEditor = { serverListsPage = ServerListsPage.PICKER }
+        var serverHashes by remember(adminEndpoint) { mutableStateOf<List<String>?>(null) }
+        var loadError by remember(adminEndpoint) { mutableStateOf<String?>(null) }
+        var loadAttempt by remember(adminEndpoint) { mutableIntStateOf(0) }
+        var saving by remember(adminEndpoint) { mutableStateOf(false) }
+        LaunchedEffect(adminEndpoint, loadAttempt) {
+            loadError = null
+            val result = ServerVkHashes.load(adminEndpoint, token = "", allowEmpty = true)
+            if (result.isSuccess) {
+                serverHashes = result.hashes
+            } else {
+                loadError = result.errorMessage ?: "Не удалось получить серверные хеши VK"
+            }
+        }
         val captchaModeForCheck by settingsStore.captchaMode.collectAsStateWithLifecycle(initialValue = "auto")
         val goDnsArgForCheck = remember(goDnsPreset, goDnsCustomInput, goDnsDohCustomInput) {
             when (SettingsStore.normalizeGoDnsPreset(goDnsPreset)) {
@@ -1900,80 +1950,53 @@ fun SettingsTabContent(
                 else -> goDnsPreset
             }
         }
-        HashesDialog(
-            hash1 = activeParts.getOrElse(0) { "" },
-            hash2 = activeParts.getOrElse(1) { "" },
-            hash3 = activeParts.getOrElse(2) { "" },
-            hash4 = activeParts.getOrElse(3) { "" },
-            captchaMode = captchaModeForCheck,
-            vkAnonPath = vkAnonPath,
-            goDnsArg = goDnsArgForCheck,
-            onSave = { h1, h2, h3, h4 ->
-                val cleaned1 = stripVkUrlStatic(h1)
-                val cleaned2 = stripVkUrlStatic(h2)
-                val cleaned3 = stripVkUrlStatic(h3)
-                val cleaned4 = stripVkUrlStatic(h4)
-                val combined = normalizeHashes(cleaned1, cleaned2, cleaned3, cleaned4)
-
-
-                scope.launch(Dispatchers.IO) {
-                    try {
-                        val url = URL("http://${PeerAddress.httpEndpoint(peerInput, effectiveServerDtlsPort)}/api/vkhashes")
-
-                        val conn = url.openConnection() as HttpURLConnection
-                        conn.requestMethod = "POST"
-                        conn.doOutput = true
-                        conn.connectTimeout = 5000
-                        conn.readTimeout = 5000
-
-                        conn.setRequestProperty("Content-Type", "application/json")
-                        AdminSession.getToken(context)?.let { token ->
-                            conn.setRequestProperty(
-                                "Authorization",
-                                "Bearer $token"
+        val serverParts = serverHashes
+        if (serverParts == null) {
+            AlertDialog(
+                onDismissRequest = closeEditor,
+                title = { Text("Серверные хеши VK") },
+                text = { Text(loadError ?: "Загрузка…") },
+                confirmButton = {
+                    if (loadError != null) TextButton(onClick = { loadAttempt++ }) { Text("Повторить") }
+                },
+                dismissButton = { TextButton(onClick = closeEditor) { Text("Закрыть") } },
+            )
+        } else {
+            HashesDialog(
+                title = "Серверные хеши VK",
+                hash1 = serverParts.getOrElse(0) { "" },
+                hash2 = serverParts.getOrElse(1) { "" },
+                hash3 = serverParts.getOrElse(2) { "" },
+                hash4 = serverParts.getOrElse(3) { "" },
+                captchaMode = captchaModeForCheck,
+                useVkAccount = vkAccountAuth,
+                vkAnonPath = vkAnonPath,
+                goDnsArg = goDnsArgForCheck,
+                saving = saving,
+                onSave = { h1, h2, h3, h4 ->
+                    val combined = normalizeHashes(h1, h2, h3, h4)
+                    val hashes = combined.split(',').filter { it.isNotBlank() }
+                    saving = true
+                    scope.launch {
+                        try {
+                            ServerVkHashes.update(adminEndpoint, serverAdminToken, hashes).fold(
+                                onSuccess = {
+                                    settingsStore.saveServerVkHashesCacheSnapshot(combined)
+                                    closeEditor()
+                                    Toast.makeText(context, "Хеши сохранены на сервере", Toast.LENGTH_SHORT).show()
+                                },
+                                onFailure = {
+                                    Toast.makeText(context, it.message ?: "Не удалось сохранить хеши", Toast.LENGTH_LONG).show()
+                                },
                             )
+                        } finally {
+                            saving = false
                         }
-
-                        val body = JSONObject().apply {
-                            put(
-                                "hashes",
-                                JSONArray(
-                                    combined.split(",").filter { it.isNotBlank() }
-                                )
-                            )
-                        }
-
-                        conn.outputStream.use {
-                            it.write(body.toString().toByteArray(Charsets.UTF_8))
-                        }
-
-                        conn.responseCode
-                        conn.disconnect()
-
-                    } catch (_: Exception) {
                     }
-                }
-
-                scope.launch {
-                    val currentProfileIdStr = settingsStore.currentProfileId.first()
-                    val currentProfile = profiles.firstOrNull { it.id == currentProfileIdStr }
-
-                    if (currentProfileIdStr.isEmpty() || (currentProfile != null && currentProfile.useGlobalHashes)) {
-                        settingsStore.saveGlobalVkHashes(combined)
-                    }
-
-                    // Coerce workers count to new max immediately!
-                    val newHashCount = combined.split(",").filter { it.isNotBlank() && it.length >= 16 }.size.coerceAtLeast(1)
-                    val newMax = SettingsStore.maxAnonymousWorkers(newHashCount)
-                    if (!vkAccountAuth && workersInput > newMax) {
-                        workersInput = newMax.toFloat()
-                    }
-
-                    saveTunnelSettingsNow(activeHashesOverride = combined) { showHashesDialog = false }
-                }
-            },
-            onDismiss = { showHashesDialog = false }
-        )
+                },
+                onDismiss = { if (!saving) closeEditor() },
+            )
+        }
     }
 
     if (showAppSettingsDialog) {
@@ -2038,8 +2061,10 @@ fun SettingsTabContent(
                         )
 
                     val currentVersion = remember { "v${com.wdtt.client.BuildConfig.VERSION_NAME.removePrefix("v")}" }
-                    var settingsUpdateUiState by remember {
-                        mutableStateOf<com.wdtt.client.UpdateUiState>(com.wdtt.client.UpdateUiState.Idle)
+                    var checkingForUpdates by remember { mutableStateOf(false) }
+                    val checkedRelease by settingsStore.checkedAppRelease.collectAsStateWithLifecycle(initialValue = null)
+                    val availableRelease = checkedRelease?.takeIf {
+                        isNewerRelease(currentVersion, com.wdtt.client.BuildConfig.VERSION_CODE.toLong(), it)
                     }
                     val updateLatestVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
                     val updateLastError by settingsStore.updateLastError.collectAsStateWithLifecycle(initialValue = "")
@@ -2082,7 +2107,7 @@ fun SettingsTabContent(
                         }
 
                         Text(
-                            text = "Проект Hoplet основан на оригинальном proxy-turn-vk-android, но развивается как самостоятельный форк.",
+                            text = "Не забывайте проверять обновления.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -2095,9 +2120,11 @@ fun SettingsTabContent(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             val snapshotUiState = updateDownloadState.toUpdateUiState()
-                            val visibleUiState = when (snapshotUiState) {
-                                com.wdtt.client.UpdateUiState.Idle -> settingsUpdateUiState
-                                else -> snapshotUiState
+                            val visibleUiState = when {
+                                snapshotUiState !is com.wdtt.client.UpdateUiState.Idle -> snapshotUiState
+                                checkingForUpdates -> com.wdtt.client.UpdateUiState.Checking
+                                availableRelease != null -> com.wdtt.client.UpdateUiState.UpdateAvailable(availableRelease)
+                                else -> com.wdtt.client.UpdateUiState.Idle
                             }
                             val releaseForAction = when (visibleUiState) {
                                 is com.wdtt.client.UpdateUiState.UpdateAvailable -> visibleUiState.release
@@ -2125,8 +2152,8 @@ fun SettingsTabContent(
                                         "Доступна ${visibleUiState.release.versionTag}"
                                     visibleUiState is com.wdtt.client.UpdateUiState.Error ->
                                         visibleUiState.message
-                                    updateLatestVersion.isNotBlank() -> "✓ Последняя версия: $updateLatestVersion"
                                     updateLastError.isNotBlank() -> updateLastError
+                                    updateLatestVersion.isNotBlank() -> "✓ Последняя известная версия: $updateLatestVersion"
                                     else -> "Не проверено"
                                 }
                             }
@@ -2175,86 +2202,29 @@ fun SettingsTabContent(
                                 Button(
                                     onClick = {
                                         scope.launch {
-                                            settingsUpdateUiState = com.wdtt.client.UpdateUiState.Checking
-
+                                            checkingForUpdates = true
                                             try {
-                                                val outcome = com.wdtt.client.performAppUpdateCheck(currentVersion)
+                                                val outcome = requireNotNull(com.wdtt.client.checkAppUpdate(settingsStore))
                                                 val release = outcome.release
-
-                                                if (release != null) {
-
-                                                    val hasUpdate =
-                                                        isNewerRelease(
-                                                            currentVersion,
-                                                            com.wdtt.client.BuildConfig.VERSION_CODE.toLong(),
-                                                            release
-                                                        )
-
-                                                    settingsUpdateUiState = if (hasUpdate) {
-                                                        com.wdtt.client.UpdateUiState.UpdateAvailable(release)
-                                                    } else {
-                                                        com.wdtt.client.UpdateUiState.Idle
-                                                    }
-
-                                                    settingsStore.saveUpdateState(
-                                                        lastCheckAt = outcome.checkedAt,
-                                                        latestVersion = release.versionTag,
-                                                        error = ""
-                                                    )
-
-                                                    Toast.makeText(
-                                                        context,
-                                                        if (hasUpdate)
-                                                            "Доступна новая версия ${release.versionTag}"
-                                                        else
-                                                            "✓ Установлена последняя версия",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-
-                                                } else {
-
-                                                    settingsUpdateUiState = com.wdtt.client.UpdateUiState.Error(
-                                                        outcome.errorMessage.ifBlank { "Не удалось проверить обновления" }
-                                                    )
-
-                                                    settingsStore.saveUpdateState(
-                                                        lastCheckAt = outcome.checkedAt,
-                                                        latestVersion = "",
-                                                        error = outcome.errorMessage
-                                                    )
-
-                                                    Toast.makeText(
-                                                        context,
-                                                        outcome.errorMessage.ifBlank { "Не удалось проверить обновления" },
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
+                                                val message = when {
+                                                    release == null -> outcome.errorMessage
+                                                    isNewerRelease(
+                                                        currentVersion, com.wdtt.client.BuildConfig.VERSION_CODE.toLong(), release,
+                                                    ) -> "Доступна новая версия " + release.versionTag
+                                                    else -> "Установлена последняя версия"
                                                 }
-
-                                            } catch (e: Exception) {
-
-                                                settingsUpdateUiState = com.wdtt.client.UpdateUiState.Error(
-                                                    e.message ?: "Ошибка проверки обновлений"
-                                                )
-
-                                                Toast.makeText(
-                                                    context,
-                                                    "Ошибка: ${e.message}",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-
+                                                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                             } finally {
-                                                if (settingsUpdateUiState is com.wdtt.client.UpdateUiState.Checking) {
-                                                    settingsUpdateUiState = com.wdtt.client.UpdateUiState.Idle
-                                                }
+                                                checkingForUpdates = false
                                             }
                                         }
                                     },
-                                    enabled = settingsUpdateUiState !is com.wdtt.client.UpdateUiState.Checking,
+                                    enabled = !checkingForUpdates,
                                     shape = RoundedCornerShape(8.dp),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                                 ) {
 
-                                    if (settingsUpdateUiState is com.wdtt.client.UpdateUiState.Checking) {
+                                    if (checkingForUpdates) {
 
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(16.dp),
@@ -2484,12 +2454,17 @@ fun SettingsTabContent(
 
                             Button(
                                 onClick = {
-                                    showHashesDialog = true
+                                    val endpoint = PeerAddress.httpEndpoint(peerInput, effectiveServerDtlsPort)
+                                    if (endpoint == adminServerEndpoint && AdminSession.isLoggedIn(context)) {
+                                        serverListsPage = ServerListsPage.PICKER
+                                    } else {
+                                        showPinDialog = true
+                                    }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(12.dp)
                             ) {
-                                Text("VK Hash")
+                                Text("Серверные списки")
                             }
                             }
 
@@ -2512,9 +2487,18 @@ fun SettingsTabContent(
         }
     }
 
-    if (showGeneralSettingsDialog) {
+    if (showGeneralSettingsDialog && !showSecretsDialog) {
+        val showGeneral = generalSettingsPage == SettingsPage.GENERAL
+        val providerTitle = if (vkTeamsCreds) "VK Teams" else "ВКонтакте"
+        val goBack = {
+            if (showGeneral) {
+                showGeneralSettingsDialog = false
+            } else {
+                generalSettingsPage = SettingsPage.GENERAL
+            }
+        }
         HopletDialog(
-            onDismissRequest = { showGeneralSettingsDialog = false },
+            onDismissRequest = goBack,
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
                 dismissOnBackPress = true,
@@ -2525,6 +2509,7 @@ fun SettingsTabContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
+                    .imePadding()
                     .navigationBarsPadding(),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp)
             ) {
@@ -2534,22 +2519,52 @@ fun SettingsTabContent(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        HopletSectionTitle("Общие настройки")
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            if (!showGeneral) {
+                                IconButton(onClick = goBack) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад")
+                                }
+                            }
+                            HopletSectionTitle(if (showGeneral) "Общие настройки" else providerTitle)
+                        }
                         IconButton(onClick = { showGeneralSettingsDialog = false }) {
                             Icon(Icons.Default.Close, contentDescription = "Закрыть")
                         }
                     }
                     Spacer(Modifier.height(12.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 480.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        GeneralBehaviorSettingsSection()
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        GeneralNetworkSettingsSection()
+                    key(generalSettingsPage) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 480.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            if (showGeneral) {
+                                TunnelCompactActionButton(
+                                    text = "Секреты",
+                                    icon = Icons.Default.Key,
+                                    onClick = { showSecretsDialog = true },
+                                    isAlert = savedConnectionPassword.isBlank(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            CallProviderPicker()
+                            if (showGeneral) {
+                                Text(providerTitle, style = MaterialTheme.typography.titleMedium)
+                            }
+                            if (!vkTeamsCreds) {
+                                VkHashSourceSettingsSection()
+                                HorizontalDivider()
+                                VkConnectionSettingsSection()
+                            }
+                            if (showGeneral) {
+                                HorizontalDivider()
+                                GeneralNetworkSettingsSection()
+                                HorizontalDivider()
+                                GeneralBehaviorSettingsSection()
+                            }
+                        }
                     }
                     Spacer(Modifier.height(16.dp))
                     Button(
@@ -2566,77 +2581,101 @@ fun SettingsTabContent(
 
     val tunnelSecretsMissing = savedConnectionPassword.isBlank()
     val connectionLifecycle = connectionProgressState.lifecycle
-    // Единый presentation-state строится только из уже существующих потоков.
-    // Он не меняет переходы TunnelManager, а лишь выбирает внешний вид control.
     val connectionControlState = when {
         connectionLifecycle == ConnectionLifecycle.DISCONNECTING -> ConnectionControlState.DISCONNECTING
-        connectionLifecycle == ConnectionLifecycle.CONNECTING || isConnecting -> ConnectionControlState.CONNECTING
-        connectionLifecycle == ConnectionLifecycle.CONNECTED && !tunnelRunning -> ConnectionControlState.DISCONNECTING
-        connectionLifecycle == ConnectionLifecycle.CONNECTED || tunnelRunning -> ConnectionControlState.CONNECTED
+        tunnelBusy && isReconnecting && serviceAttemptStartedAt == null -> ConnectionControlState.RECONNECTING
+        tunnelBusy && tunnelRunning -> ConnectionControlState.CONNECTED
+        cooldownSeconds > 0 && !tunnelBusy && !isConnecting &&
+            !preparingConnection && !pendingStartAfterVpnPermission -> ConnectionControlState.DISABLED
         connectionLifecycle == ConnectionLifecycle.ERROR -> ConnectionControlState.ERROR
-        cooldownSeconds > 0 -> ConnectionControlState.DISABLED
+        pendingStartAfterVpnPermission || preparingConnection || tunnelBusy || isConnecting ||
+            connectionLifecycle == ConnectionLifecycle.CONNECTING -> ConnectionControlState.CONNECTING
+        tunnelRunning -> ConnectionControlState.DISCONNECTING
         else -> ConnectionControlState.READY
     }
-    // Режим можно менять только в состоянии ожидания или после ошибки.
-    // Состояние подключения остаётся единственным источником истины для UI.
-    val showModeSelector = connectionLifecycle == ConnectionLifecycle.IDLE ||
-        connectionLifecycle == ConnectionLifecycle.ERROR
-    val heroStatusLabel = when {
-        connectionLifecycle == ConnectionLifecycle.DISCONNECTING -> "Отключение"
-        tunnelRunning -> "Подключено"
-        isConnecting -> "Подключение"
-        connectionLifecycle == ConnectionLifecycle.ERROR -> "Ошибка"
-        cooldownSeconds > 0 -> "Пауза"
-        else -> "Готово"
+    val showModeSelector = !tunnelBusy && !pendingStartAfterVpnPermission &&
+        (connectionLifecycle == ConnectionLifecycle.IDLE || connectionLifecycle == ConnectionLifecycle.ERROR)
+    val heroStatusLabel = when (connectionControlState) {
+        ConnectionControlState.DISCONNECTING -> "Отключение"
+        ConnectionControlState.RECONNECTING -> "Переподключение"
+        ConnectionControlState.CONNECTED -> "Подключено"
+        ConnectionControlState.CONNECTING -> "Подключение"
+        ConnectionControlState.ERROR -> "Ошибка"
+        ConnectionControlState.DISABLED -> "Пауза"
+        ConnectionControlState.READY -> if (isValid) "Готово" else "Настройка"
     }
-    val heroStatusColor = when {
-        connectionLifecycle == ConnectionLifecycle.DISCONNECTING -> WDTTColors.warning
-        tunnelRunning -> MaterialTheme.colorScheme.primary
-        isConnecting -> MaterialTheme.colorScheme.secondary
-        connectionLifecycle == ConnectionLifecycle.ERROR -> MaterialTheme.colorScheme.error
-        cooldownSeconds > 0 -> WDTTColors.warning
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    val heroStatusColor = when (connectionControlState) {
+        ConnectionControlState.DISCONNECTING, ConnectionControlState.DISABLED -> WDTTColors.warning
+        ConnectionControlState.CONNECTED -> MaterialTheme.colorScheme.primary
+        ConnectionControlState.ERROR -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.secondary
     }
-    val heroStatusIcon = when {
-        connectionLifecycle == ConnectionLifecycle.DISCONNECTING -> Icons.Default.Stop
-        tunnelRunning -> Icons.Default.Verified
-        isConnecting -> Icons.Default.PowerSettingsNew
-        connectionLifecycle == ConnectionLifecycle.ERROR -> Icons.Default.Error
-        cooldownSeconds > 0 -> Icons.Default.Warning
-        else -> Icons.Default.Info
+    val heroStatusIcon = when (connectionControlState) {
+        ConnectionControlState.DISCONNECTING -> Icons.Default.Stop
+        ConnectionControlState.CONNECTED -> Icons.Default.Verified
+        ConnectionControlState.CONNECTING, ConnectionControlState.RECONNECTING -> Icons.Default.PowerSettingsNew
+        ConnectionControlState.ERROR -> Icons.Default.Error
+        ConnectionControlState.DISABLED -> Icons.Default.Warning
+        ConnectionControlState.READY -> Icons.Default.Info
     }
     val heroTitle = when {
         connectionLifecycle == ConnectionLifecycle.DISCONNECTING -> "Отключение"
-        tunnelRunning -> "Туннель активен"
-        isConnecting -> "Идет подключение"
+        connectionControlState == ConnectionControlState.RECONNECTING -> "Восстанавливаем соединение"
+        connectionControlState == ConnectionControlState.CONNECTED -> "Туннель активен"
+        connectionControlState == ConnectionControlState.CONNECTING -> "Идёт подключение"
         connectionLifecycle == ConnectionLifecycle.ERROR -> "Подключение не удалось"
+        connectionControlState == ConnectionControlState.DISABLED -> "Небольшая пауза"
         tunnelSecretsMissing -> "Нужны секреты"
         !isValid -> "Проверьте параметры"
-        cooldownSeconds > 0 -> "Небольшая пауза"
         else -> "Готово к запуску"
     }
     val heroSubtitle = when {
         connectionLifecycle == ConnectionLifecycle.DISCONNECTING -> "Останавливаем текущий сеанс."
-        tunnelRunning -> "TURN и TUN работают в текущем профиле."
-        isConnecting -> connectionProgressState.statusText
+        connectionControlState == ConnectionControlState.RECONNECTING -> "Ожидаем восстановления туннеля."
+        connectionControlState == ConnectionControlState.CONNECTED -> "TURN и TUN работают в текущем профиле."
+        pendingStartAfterVpnPermission -> "Подтвердите разрешение на VPN."
+        preparingConnection -> "Подготавливаем параметры туннеля."
+        connectionControlState == ConnectionControlState.CONNECTING -> connectionProgressState.statusText
         connectionLifecycle == ConnectionLifecycle.ERROR -> connectionProgressState.errorReason ?: "Повторите подключение еще раз."
-        tunnelSecretsMissing -> "Добавьте секрет подключения перед запуском Tunnel."
+        connectionControlState == ConnectionControlState.DISABLED -> "Завершаем предыдущий сеанс."
+        tunnelSecretsMissing -> "Добавьте секрет подключения перед запуском туннеля."
         !isValid -> "Заполните обязательные параметры перед подключением."
-        cooldownSeconds > 0 -> "Повторное подключение будет доступно через $cooldownSeconds c."
         currentProfileName.isNotEmpty() -> "Текущий профиль: $currentProfileName"
         else -> "Выберите профиль и запустите подключение."
     }
+    val cancellableAttempt = attemptStartedAt.takeIf { connectionControlState == ConnectionControlState.CONNECTING }
+    val cancelRemainingMs by key(cancellableAttempt) {
+        produceState(
+            initialValue = cancellableAttempt?.let { connectionCancelRemainingMs(it, SystemClock.elapsedRealtime()) } ?: 0L,
+        ) {
+            val startedAt = cancellableAttempt ?: return@produceState
+            while (true) {
+                val remaining = connectionCancelRemainingMs(startedAt, SystemClock.elapsedRealtime())
+                value = remaining
+                if (remaining == 0L) break
+                delay((remaining - 1L) % 1_000L + 1L)
+            }
+        }
+    }
+    val canCancelConnection = cancellableAttempt != null && cancelRemainingMs == 0L
     val heroButtonLabel = when (connectionControlState) {
         ConnectionControlState.CONNECTED -> "Отключить"
-        ConnectionControlState.CONNECTING -> "Подключение…"
+        ConnectionControlState.CONNECTING -> if (canCancelConnection) "Отменить подключение" else "Подключение…"
+        ConnectionControlState.RECONNECTING -> "Переподключение…"
         ConnectionControlState.DISCONNECTING -> "Отключение…"
-        ConnectionControlState.ERROR -> "Повторить"
+        ConnectionControlState.ERROR -> if (tunnelBusy) "Остановить" else "Повторить"
         ConnectionControlState.DISABLED -> "Подождите"
-        ConnectionControlState.READY -> "Подключить"
+        ConnectionControlState.READY -> if (tunnelSecretsMissing) "Настроить подключение" else "Подключить"
     }
     val heroButtonCaption = when (connectionControlState) {
-        ConnectionControlState.CONNECTED -> uptimeText ?: "Сеанс активен"
-        ConnectionControlState.DISABLED -> "$cooldownSeconds с"
+        ConnectionControlState.CONNECTED -> uptimeText.orEmpty()
+        ConnectionControlState.CONNECTING -> if (cancellableAttempt != null && !canCancelConnection) {
+            "Отмена через ${(cancelRemainingMs + 999L) / 1_000L} с"
+        } else {
+            ""
+        }
+        ConnectionControlState.DISABLED -> "Повтор через $cooldownSeconds с"
+        ConnectionControlState.RECONNECTING -> "Нажмите, чтобы остановить"
         else -> ""
     }
 
@@ -2699,32 +2738,38 @@ fun SettingsTabContent(
                 Spacer(modifier = Modifier.weight(1f))
             }
 
-            val headerButtonAccent = HopletTheme.colors.accent
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                LiquidGlassIconButton(
-                    onClick = onUpdatesClick,
-                    icon = Icons.Outlined.DownloadForOffline,
-                    iconContentDescription = "Обновления",
-                    accentColor = headerButtonAccent,
-                    accessibilityDescription = if (!updateVersionLabel.isNullOrBlank()) {
-                        "Обновления. Доступна новая версия"
-                    } else {
-                        "Обновления"
-                    }
-                )
-                LiquidGlassIconButton(
-                    onClick = onNotificationsClick,
-                    icon = Icons.Default.Notifications,
-                    iconContentDescription = "Уведомления",
-                    accentColor = headerButtonAccent,
-                    badgeCount = unreadNotificationCount
-                )
-                LiquidGlassIconButton(
-                    onClick = { showAppSettingsDialog = true },
-                    icon = Icons.Default.Settings,
-                    iconContentDescription = "Настройки Tunnel",
-                    accentColor = headerButtonAccent
-                )
+            val updateAvailable = !updateVersionLabel.isNullOrBlank()
+            val headerColors = MaterialTheme.colorScheme
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = headerColors.surfaceContainerHigh.copy(alpha = 0.72f),
+                border = BorderStroke(1.dp, headerColors.outlineVariant),
+            ) {
+                Row {
+                    TunnelHeaderAction(
+                        onClick = onUpdatesClick,
+                        icon = Icons.Outlined.FileDownload,
+                        label = "Обновления",
+                        status = if (updateAvailable) "Доступна новая версия" else null,
+                        highlighted = updateAvailable,
+                    )
+                    TunnelHeaderAction(
+                        onClick = onNotificationsClick,
+                        icon = Icons.Outlined.NotificationsNone,
+                        label = "Уведомления",
+                        status = if (unreadNotificationCount > 0) {
+                            "Непрочитанных: $unreadNotificationCount"
+                        } else {
+                            null
+                        },
+                        unreadCount = unreadNotificationCount,
+                    )
+                    TunnelHeaderAction(
+                        onClick = { showAppSettingsDialog = true },
+                        icon = Icons.Outlined.Settings,
+                        label = "Настройки Tunnel",
+                    )
+                }
             }
         }
 
@@ -2732,8 +2777,8 @@ fun SettingsTabContent(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             color = AppCardDefaults.containerColor(),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
-            shadowElevation = 4.dp
+            border = BorderStroke(1.dp, HopletTheme.colors.borderStrong),
+            shadowElevation = 3.dp
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2749,24 +2794,33 @@ fun SettingsTabContent(
                 )
                 TunnelMetricTile(
                     label = "Потоки",
-                    value = activeWorkers.toString(),
+                    value = "$activeWorkers / ${currentWorkers.roundToInt()}",
                     modifier = Modifier.widthIn(min = 84.dp)
                 )
             }
 
-            Text(
-                text = heroTitle,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Text(
-                text = heroSubtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AnimatedContent(
+                    targetState = heroTitle,
+                    transitionSpec = {
+                        (fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 4 }) togetherWith
+                            (fadeOut(tween(120)) + slideOutVertically(tween(150)) { -it / 5 })
+                    },
+                    label = "tunnel_status_title",
+                ) { title ->
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Text(
+                    text = heroSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
 
-            // Компактная настройка режима находится непосредственно над «Секреты».
             // Условный rendering не оставляет пустого места после подключения.
             if (showModeSelector) {
                 TransportModeButton(
@@ -2779,23 +2833,11 @@ fun SettingsTabContent(
                 var expanded by remember { mutableStateOf(false) }
 
                 Box(modifier = Modifier.fillMaxWidth()) {
-                    Row(
+                    TunnelProfileButton(
+                        title = if (currentProfileName.isNotEmpty()) currentProfileName else "Быстрый выбор профиля",
+                        onClick = { expanded = true },
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TunnelProfileButton(
-                            title = if (currentProfileName.isNotEmpty()) currentProfileName else "Быстрый выбор профиля",
-                            onClick = { expanded = true },
-                            modifier = Modifier.weight(1f)
-                        )
-                        TunnelCompactActionButton(
-                            text = "Секреты",
-                            icon = Icons.Default.Key,
-                            onClick = { showSecretsDialog = true },
-                            isAlert = tunnelSecretsMissing
-                        )
-                    }
+                    )
 
                     HopletDropdownMenu(
                         expanded = expanded,
@@ -2825,7 +2867,7 @@ fun SettingsTabContent(
                                         workersInput = roundToGroup(
                                             settingsStore.workersPerHash.first().toFloat(),
                                             dynamicMaxWorkers,
-                                            vkAccountAuth
+                                            useVkAccountForTunnel
                                         )
 
                                         if (tunnelBusy) {
@@ -2861,59 +2903,41 @@ fun SettingsTabContent(
                         }
                     }
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TunnelCompactActionButton(
-                        text = "Секреты",
-                        icon = Icons.Default.Key,
-                        onClick = { showSecretsDialog = true },
-                        isAlert = tunnelSecretsMissing
-                    )
-                }
             }
 
-            Box(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                TunnelConnectionButton(
-                    title = heroButtonLabel,
-                    subtitle = heroButtonCaption,
-                    // Кнопка остаётся доступной и при неполных параметрах: по нажатию
-                    // пользователь получает понятный путь к вводу секрета/исправлению
-                    // настроек, вместо «немой» disabled-кнопки.
-                    enabled = when (connectionControlState) {
-                        ConnectionControlState.READY,
-                        ConnectionControlState.ERROR -> cooldownSeconds == 0 && !tunnelBusy
-                        ConnectionControlState.CONNECTED -> tunnelBusy
-                        else -> false
-                    },
-                    state = connectionControlState,
-                    onClick = {
-                        if (tunnelBusy) {
-                            context.startService(
-                                Intent(context, TunnelService::class.java).apply { action = "STOP" }
-                            )
-                        } else if (savedConnectionPassword.isBlank()) {
-                            showSecretsDialog = true
-                        } else if (!isValid) {
-                            Toast.makeText(
-                                context,
-                                "Проверьте параметры подключения",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        } else {
-                            if (autoSwitchToLogs) {
-                                onConnectRequested()
+            TunnelConnectionButton(
+                title = heroButtonLabel,
+                subtitle = heroButtonCaption,
+                enabled = when (connectionControlState) {
+                    ConnectionControlState.READY, ConnectionControlState.ERROR -> !vpnPermissionInFlight
+                    ConnectionControlState.CONNECTING -> canCancelConnection
+                    ConnectionControlState.CONNECTED, ConnectionControlState.RECONNECTING -> tunnelBusy
+                    else -> false
+                },
+                state = connectionControlState,
+                onClick = {
+                    when (connectionControlState) {
+                        ConnectionControlState.CONNECTING -> cancellableAttempt?.let(::cancelPendingConnection)
+                        ConnectionControlState.CONNECTED,
+                        ConnectionControlState.RECONNECTING -> TunnelControl.stop(context)
+                        ConnectionControlState.READY, ConnectionControlState.ERROR -> when {
+                            TunnelManager.enabled.value -> TunnelControl.stop(context)
+                            tunnelSecretsMissing -> {
+                                generalSettingsPage = SettingsPage.GENERAL
+                                showGeneralSettingsDialog = true
                             }
-                            requestVpnAndStart()
+                            !isValid -> Toast.makeText(
+                                context, "Проверьте параметры подключения", Toast.LENGTH_SHORT,
+                            ).show()
+                            else -> {
+                                if (autoSwitchToLogs) onConnectRequested()
+                                requestVpnAndStart()
+                            }
                         }
+                        ConnectionControlState.DISCONNECTING, ConnectionControlState.DISABLED -> Unit
                     }
-                )
-            }
+                }
+            )
 
             androidx.compose.animation.AnimatedVisibility(
                 visible = tunnelRunning && showSpeedGraph,
@@ -3033,18 +3057,20 @@ fun SettingsTabContent(
                     }
 
                     val maxWorkers = dynamicMaxWorkers
-                    val minWorkers = if (vkAccountAuth) 1f else WORKERS_PER_GROUP.toFloat()
-                    val workerStep = if (vkAccountAuth) 1f else WORKERS_PER_GROUP.toFloat()
-                    val currentWorkersVal = if (vkAccountAuth) {
+                    val minWorkers = if (useVkAccountForTunnel) 1f else WORKERS_PER_GROUP.toFloat()
+                    val workerStep = if (useVkAccountForTunnel) 1f else WORKERS_PER_GROUP.toFloat()
+                    val currentWorkersVal = if (useVkAccountForTunnel) {
                         currentWorkers.coerceIn(1f, maxWorkers).roundToInt().toFloat()
                     } else {
                         roundToGroup(currentWorkers.coerceIn(minWorkers, maxWorkers), maxWorkers)
                     }
 
-                    CompactSteppedSlider(
+                    if (useVkAccountForTunnel && vkWorkerAccounts) {
+                        Text("До ${SettingsStore.VK_ACCOUNT_MAX_WORKERS} потоков на каждый аккаунт VK", style = MaterialTheme.typography.bodySmall)
+                    } else CompactSteppedSlider(
                         value = currentWorkersVal,
                         onValueChange = { raw ->
-                            workersInput = if (vkAccountAuth) {
+                            workersInput = if (useVkAccountForTunnel) {
                                 raw.coerceIn(1f, maxWorkers).roundToInt().toFloat()
                             } else {
                                 roundToGroup(raw, maxWorkers)
@@ -3238,451 +3264,42 @@ private fun TunnelCompactActionButton(
     }
 }
 
-private fun Modifier.liquidGlassLayer(
-    pigment: Color,
-    enabled: Boolean,
-    innerBorderColor: Color,
-    brightness: Float = 1f,
-    reflectionShift: Float = 0f,
-): Modifier = drawWithCache {
-    val shadedPigment = lerp(Color(0xFF071012), pigment, brightness)
-    val deepPigment = shadedPigment.copy(
-        red = shadedPigment.red * 0.22f,
-        green = shadedPigment.green * 0.22f,
-        blue = shadedPigment.blue * 0.26f
-    )
-    val liquidBrush = Brush.radialGradient(
-        colors = listOf(
-            shadedPigment.copy(alpha = if (enabled) 0.80f else 0.34f),
-            shadedPigment.copy(alpha = if (enabled) 0.62f else 0.22f),
-            deepPigment.copy(alpha = if (enabled) 0.80f else 0.30f),
-            Color(0xFF071012).copy(alpha = if (enabled) 0.90f else 0.80f)
-        ),
-        center = Offset(
-            size.width * (0.40f + reflectionShift * 0.025f),
-            size.height * (0.30f + reflectionShift * 0.04f)
-        ),
-        radius = size.minDimension * 0.86f
-    )
-    val lowerDepth = Brush.linearGradient(
-        colors = listOf(
-            Color.Transparent,
-            Color.Black.copy(alpha = 0.08f),
-            Color.Black.copy(alpha = if (enabled) 0.30f else 0.44f)
-        ),
-        start = Offset(0f, size.height * 0.20f),
-        end = Offset(0f, size.height)
-    )
-    val highlightBrush = Brush.radialGradient(
-        colors = listOf(
-            Color.White.copy(alpha = if (enabled) 0.14f else 0.06f),
-            Color.White.copy(alpha = if (enabled) 0.045f else 0.015f),
-            Color.Transparent
-        ),
-        center = Offset(
-            size.width * (0.30f + reflectionShift * 0.04f),
-            size.height * (0.18f + reflectionShift * 0.06f)
-        ),
-        radius = size.minDimension * 0.60f
-    )
-    val reflectionBrush = Brush.radialGradient(
-        colors = listOf(
-            Color.White.copy(alpha = if (enabled) 0.10f else 0.035f),
-            Color.White.copy(alpha = if (enabled) 0.025f else 0.008f),
-            Color.Transparent
-        ),
-        center = Offset(
-            size.width * (0.34f + reflectionShift * 0.04f),
-            size.height * (0.13f + reflectionShift * 0.08f)
-        ),
-        radius = size.minDimension * 0.72f
-    )
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(
-            Color.White.copy(alpha = 0.24f),
-            shadedPigment.copy(alpha = 0.82f),
-            Color.Black.copy(alpha = 0.22f)
-        ),
-        start = Offset(size.width * 0.12f, size.height * 0.08f),
-        end = Offset(size.width * 0.90f, size.height * 0.92f)
-    )
-    val ringWidth = 1.0.dp.toPx()
-    val innerRingWidth = 0.7.dp.toPx()
-
-    onDrawWithContent {
-        drawCircle(brush = liquidBrush)
-        drawRect(brush = lowerDepth)
-        drawCircle(brush = highlightBrush)
-        // Wide, low-alpha reflection keeps the surface curved without a hard white arc.
-        drawOval(
-            brush = reflectionBrush,
-            topLeft = Offset(size.width * 0.08f, size.height * 0.02f),
-            size = androidx.compose.ui.geometry.Size(size.width * 0.84f, size.height * 0.58f)
-        )
-        drawCircle(brush = rimBrush, style = Stroke(width = ringWidth))
-        drawCircle(color = innerBorderColor, style = Stroke(width = innerRingWidth))
-        drawContent()
-    }
-}
-
 @Composable
-private fun LiquidGlassIconButton(
+private fun TunnelHeaderAction(
     onClick: () -> Unit,
     icon: ImageVector,
-    iconContentDescription: String,
-    accentColor: Color,
-    accessibilityDescription: String = iconContentDescription,
-    modifier: Modifier = Modifier,
-    badgeCount: Int = 0,
+    label: String,
+    status: String? = null,
+    highlighted: Boolean = false,
+    unreadCount: Int = 0,
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val pressScale by animateFloatAsState(
-        targetValue = if (isPressed) 0.985f else 1f,
-        animationSpec = tween(110),
-        label = "top_glass_button_press_scale"
-    )
-    val brightness by animateFloatAsState(
-        targetValue = if (isPressed) 0.56f else 0.72f,
-        animationSpec = tween(110),
-        label = "top_glass_button_brightness"
-    )
-    val reflectionShift by animateFloatAsState(
-        targetValue = if (isPressed) 1f else 0f,
-        animationSpec = tween(130),
-        label = "top_glass_button_reflection"
-    )
-    val haloScale by animateFloatAsState(
-        targetValue = if (isPressed) 1.01f else 1.07f,
-        animationSpec = tween(130),
-        label = "top_glass_button_halo_scale"
-    )
-
-    Box(
-        modifier = modifier.size(44.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .scale(haloScale)
-                .background(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            accentColor.copy(alpha = if (isPressed) 0.10f else 0.20f),
-                            Color.Transparent
-                        )
-                    ),
-                    shape = CircleShape
-                )
-        )
-        Surface(
-            onClick = onClick,
-            shape = CircleShape,
-            color = Color.Transparent,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            border = BorderStroke(0.8.dp, accentColor.copy(alpha = 0.58f)),
-            shadowElevation = 7.dp,
-            interactionSource = interactionSource,
-            modifier = Modifier
-                .size(42.dp)
-                .scale(pressScale)
-                .semantics { contentDescription = accessibilityDescription }
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(2.dp)
-                    .clip(CircleShape)
-                    .liquidGlassLayer(
-                        pigment = accentColor,
-                        enabled = true,
-                        innerBorderColor = Color.White.copy(alpha = 0.22f),
-                        brightness = brightness,
-                        reflectionShift = reflectionShift
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.94f),
-                    modifier = Modifier.size(21.dp)
-                )
-            }
-        }
-
-        if (badgeCount > 0) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .offset(x = 1.dp, y = (-3).dp),
-                shape = CircleShape,
-                color = Color(0xFFE11D48).copy(alpha = 0.97f),
-                contentColor = Color.White.copy(alpha = 0.98f),
-                border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.38f)),
-                shadowElevation = 5.dp,
-            ) {
-                Text(
-                    text = notificationBadgeLabel(badgeCount),
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
-                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                        .wrapContentSize(Alignment.Center),
-                    fontSize = 10.sp,
-                    lineHeight = 10.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun TunnelConnectionButton(
-    title: String,
-    subtitle: String,
-    enabled: Boolean,
-    state: ConnectionControlState,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val pressScale by animateFloatAsState(
-        targetValue = if (isPressed) 0.97f else 1f,
-        animationSpec = tween(110),
-        label = "tunnel_button_press_scale"
-    )
-    // Deliberately saturated pigments: the colour lives inside the glass layers,
-    // rather than being reduced to a grey surface with a thin tint.
-    val readyEmerald = Color(0xFF00C49A)
-    val connectedCrimson = Color(0xFFEF2D4F)
-    val connectingTeal = Color(0xFF4F91A0)
-    val disconnectingCrimson = Color(0xFFC45B65)
-    val errorCrimson = Color(0xFFB9364A)
-    val disabledSlate = Color(0xFF3A4A50)
-    val stateAccent = when (state) {
-        ConnectionControlState.CONNECTED -> connectedCrimson
-        ConnectionControlState.CONNECTING -> connectingTeal
-        ConnectionControlState.DISCONNECTING -> disconnectingCrimson
-        ConnectionControlState.ERROR -> errorCrimson
-        ConnectionControlState.DISABLED -> disabledSlate
-        ConnectionControlState.READY -> readyEmerald
-    }
-    val liquidColor by animateColorAsState(
-        targetValue = stateAccent,
-        animationSpec = tween(360),
-        label = "tunnel_button_liquid_tint"
-    )
-    val baseColor = if (enabled) stateAccent else disabledSlate
-    val haloColor by animateColorAsState(
-        targetValue = baseColor,
-        animationSpec = tween(280),
-        label = "tunnel_button_halo"
-    )
-    val haloAlpha by animateFloatAsState(
-        targetValue = when (state) {
-            ConnectionControlState.CONNECTED -> 0.24f
-            ConnectionControlState.CONNECTING -> 0.13f
-            ConnectionControlState.DISCONNECTING -> 0.16f
-            ConnectionControlState.ERROR -> 0.17f
-            ConnectionControlState.READY -> 0.22f
-            ConnectionControlState.DISABLED -> 0.03f
-        },
-        animationSpec = tween(280),
-        label = "tunnel_button_halo_alpha"
-    )
-    val haloScale by animateFloatAsState(
-        targetValue = when (state) {
-            ConnectionControlState.CONNECTED -> 1.045f
-            ConnectionControlState.READY -> 1.025f
-            ConnectionControlState.CONNECTING,
-            ConnectionControlState.DISCONNECTING,
-            ConnectionControlState.ERROR -> 1.015f
-            ConnectionControlState.DISABLED -> 1f
-        },
-        animationSpec = tween(280),
-        label = "tunnel_button_scale"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = when (state) {
-            ConnectionControlState.CONNECTED -> connectedCrimson.copy(alpha = 0.62f)
-            ConnectionControlState.CONNECTING -> connectingTeal.copy(alpha = 0.64f)
-            ConnectionControlState.DISCONNECTING -> disconnectingCrimson.copy(alpha = 0.70f)
-            ConnectionControlState.ERROR -> errorCrimson.copy(alpha = 0.72f)
-            ConnectionControlState.READY -> readyEmerald.copy(alpha = 0.64f)
-            ConnectionControlState.DISABLED -> disabledSlate.copy(alpha = 0.42f)
-        },
-        animationSpec = tween(280),
-        label = "tunnel_button_border"
-    )
-    val innerBorderColor by animateColorAsState(
-        targetValue = when (state) {
-            ConnectionControlState.CONNECTED -> Color.White.copy(alpha = 0.26f)
-            ConnectionControlState.CONNECTING,
-            ConnectionControlState.DISCONNECTING -> Color.White.copy(alpha = 0.19f)
-            ConnectionControlState.ERROR -> Color.White.copy(alpha = 0.18f)
-            ConnectionControlState.READY -> Color.White.copy(alpha = 0.28f)
-            ConnectionControlState.DISABLED -> Color.White.copy(alpha = 0.08f)
-        },
-        animationSpec = tween(280),
-        label = "tunnel_button_inner_border"
-    )
-    val titleColor by animateColorAsState(
-        targetValue = when (state) {
-            ConnectionControlState.DISABLED -> Color.White.copy(alpha = 0.48f)
-            else -> Color.White.copy(alpha = 0.96f)
-        },
-        animationSpec = tween(280),
-        label = "tunnel_button_title"
-    )
-    val subtitleColor by animateColorAsState(
-        targetValue = when (state) {
-            // Uptime is deliberately secondary to the action label.
-            ConnectionControlState.CONNECTED -> Color.White.copy(alpha = 0.66f)
-            ConnectionControlState.CONNECTING -> Color(0xFFE9FAFC)
-            ConnectionControlState.DISCONNECTING -> Color(0xFFFFECEC)
-            ConnectionControlState.ERROR -> Color(0xFFFFE9E5)
-            ConnectionControlState.READY -> Color(0xFFE4FFF6)
-            ConnectionControlState.DISABLED -> Color.White.copy(alpha = 0.42f)
-        },
-        animationSpec = tween(280),
-        label = "tunnel_button_subtitle"
-    )
-    val iconColor by animateColorAsState(
-        targetValue = when (state) {
-            ConnectionControlState.CONNECTED -> Color(0xFFFFF6F7)
-            ConnectionControlState.CONNECTING,
-            ConnectionControlState.DISCONNECTING -> Color(0xFFF1FEFF)
-            ConnectionControlState.ERROR -> Color(0xFFFFF3F0)
-            ConnectionControlState.READY -> Color(0xFFF0FFFA)
-            ConnectionControlState.DISABLED -> Color.White.copy(alpha = 0.42f)
-        },
-        animationSpec = tween(280),
-        label = "tunnel_button_icon"
-    )
-
-    Box(
-        modifier = modifier
-            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .size(176.dp)
+    val colors = MaterialTheme.colorScheme
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .size(48.dp)
             .semantics {
-                contentDescription = when (state) {
-                    ConnectionControlState.READY -> "Подключить VPN"
-                    ConnectionControlState.CONNECTING -> "Подключение"
-                    ConnectionControlState.CONNECTED -> "Отключить VPN"
-                    ConnectionControlState.DISCONNECTING -> "Отключение"
-                    ConnectionControlState.ERROR -> "Ошибка подключения"
-                    ConnectionControlState.DISABLED -> "Подключение временно недоступно"
-                }
-                stateDescription = title
+                contentDescription = label
+                if (status != null) stateDescription = status
             },
-        contentAlignment = Alignment.Center
+        colors = IconButtonDefaults.iconButtonColors(
+            contentColor = if (highlighted) colors.primary else colors.onSurfaceVariant,
+        ),
     ) {
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .scale(haloScale)
-                .background(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            haloColor.copy(alpha = haloAlpha),
-                            Color.Transparent
-                        )
-                    ),
-                    shape = CircleShape
-                )
-        )
-        Surface(
-            onClick = onClick,
-            enabled = enabled,
-            shape = CircleShape,
-            color = Color.Transparent,
-            contentColor = Color.White,
-            border = BorderStroke(0.8.dp, borderColor),
-            shadowElevation = when (state) {
-                ConnectionControlState.CONNECTED,
-                ConnectionControlState.READY -> 9.dp
-                ConnectionControlState.CONNECTING,
-                ConnectionControlState.DISCONNECTING,
-                ConnectionControlState.ERROR -> 7.dp
-                ConnectionControlState.DISABLED -> 2.dp
-            },
-            interactionSource = interactionSource,
-            modifier = Modifier
-                .size(168.dp)
-                .scale(pressScale)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(5.dp)
-                    .clip(CircleShape)
-                    .liquidGlassLayer(
-                        pigment = liquidColor,
-                        enabled = enabled,
-                        innerBorderColor = innerBorderColor
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                AnimatedContent(
-                    targetState = state,
-                    transitionSpec = {
-                        fadeIn(animationSpec = tween(220)) togetherWith
-                            fadeOut(animationSpec = tween(160))
-                    },
-                    label = "tunnel_button_content"
-                ) { currentState ->
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        when (currentState) {
-                            ConnectionControlState.CONNECTING,
-                            ConnectionControlState.DISCONNECTING -> CircularProgressIndicator(
-                                modifier = Modifier.size(28.dp),
-                                color = iconColor,
-                                strokeWidth = 2.5.dp
-                            )
-                            ConnectionControlState.CONNECTED -> Icon(
-                                imageVector = Icons.Default.PowerSettingsNew,
-                                contentDescription = null,
-                                tint = iconColor,
-                                modifier = Modifier.size(36.dp)
-                            )
-                            ConnectionControlState.ERROR -> Icon(
-                                imageVector = Icons.Default.Error,
-                                contentDescription = null,
-                                tint = iconColor,
-                                modifier = Modifier.size(30.dp)
-                            )
-                            ConnectionControlState.READY,
-                            ConnectionControlState.DISABLED -> Icon(
-                                imageVector = Icons.Default.PowerSettingsNew,
-                                contentDescription = null,
-                                tint = iconColor,
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 19.sp),
-                            fontWeight = FontWeight.SemiBold,
-                            color = titleColor,
-                            maxLines = 1
-                        )
-                        if (subtitle.isNotBlank()) {
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = subtitleColor,
-                                maxLines = 1
-                            )
-                        }
+        BadgedBox(
+            badge = {
+                if (unreadCount > 0) {
+                    Badge(modifier = Modifier.clearAndSetSemantics {}) {
+                        Text(notificationBadgeLabel(unreadCount))
                     }
                 }
-            }
+            },
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
@@ -4022,7 +3639,8 @@ fun HashesDialog(
     captchaMode: String = "auto",
     vkAnonPath: String = "vkcalls",
     goDnsArg: String = "yandex",
-    preferServerHashesForCheck: Boolean = true,
+    useVkAccount: Boolean = false,
+    saving: Boolean = false,
     onSave: (String, String, String, String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -4035,43 +3653,18 @@ fun HashesDialog(
     var isChecking by remember { mutableStateOf(false) }
     var isGenerating by remember { mutableStateOf(false) }
     var checkJob by remember { mutableStateOf<Job?>(null) }
-    var checkResults by remember { mutableStateOf<Map<Int, com.wdtt.client.HashCheckResult>>(emptyMap()) }
+    var checkResults by remember { mutableStateOf<Map<Int, HashCheckResult>>(emptyMap()) }
     var menuExpanded by remember { mutableStateOf(false) }
 
     val currentHashes = remember(h1, h2, h3, h4) {
         listOf(h1, h2, h3, h4).map { stripVkUrlStatic(it) }
     }
 
-    var serverHashes by remember { mutableStateOf<List<String>>(emptyList()) }
-
-    LaunchedEffect(preferServerHashesForCheck) {
-        if (!preferServerHashesForCheck) {
-            serverHashes = emptyList()
-            return@LaunchedEffect
-        }
-        val server = PeerAddress.httpEndpoint(
-            SettingsStore(context).peer.first(),
-            56000
-        )
-
-        serverHashes = ServerVkHashes.load(
-            server = server,
-            token = AdminSession.getToken(context) ?: ""
-        ).hashes
-    }
-
     val filledHashes = remember(currentHashes) {
         currentHashes.filter { it.isNotBlank() }
     }
-    val checkableHashes = remember(currentHashes, serverHashes, preferServerHashesForCheck) {
-
-        val hashes =
-            if (preferServerHashesForCheck && serverHashes.isNotEmpty())
-                serverHashes
-            else
-                currentHashes
-
-        hashes.mapIndexedNotNull { index, hash ->
+    val checkableHashes = remember(currentHashes) {
+        currentHashes.mapIndexedNotNull { index, hash ->
             if (hash.length >= 16)
                 index + 1 to hash
             else
@@ -4083,7 +3676,7 @@ fun HashesDialog(
     }
     val okCount = checkResults.values.count { it.status == "ok" }
     val badCount = checkResults.values.count {
-        it.status in setOf("dead", "error", "network", "limited", "captcha")
+        it.status in setOf("dead", "error", "network", "limited", "captcha", "auth_required")
     }
     val tunnelBusy by TunnelManager.enabled.collectAsStateWithLifecycle()
     val vkLoggedIn = remember { mutableStateOf(VkAuthWebViewManager.hasVkSessionCookie()) }
@@ -4143,10 +3736,7 @@ fun HashesDialog(
 
     fun cancelHashCheck(updateUi: Boolean = true) {
         checkJob?.cancel()
-        checkJob = null
-        ManlCaptchaWebViewManager.cancelCaptcha()
         if (updateUi) {
-            isChecking = false
             val active = checkResults.filterValues {
                 it.status in setOf("pending", "checking", "solving_captcha")
             }
@@ -4164,40 +3754,39 @@ fun HashesDialog(
     }
 
     fun startHashCheck() {
-        if (isChecking || tunnelBusy || checkableHashes.isEmpty()) return
+        if (isChecking || isGenerating || tunnelBusy || checkableHashes.isEmpty()) return
         checkJob = scope.launch {
             isChecking = true
             checkResults = checkableHashes.associate { (slot, hash) ->
-                slot to com.wdtt.client.HashCheckResult(
+                slot to HashCheckResult(
                     hash = hash,
                     status = "pending",
                     message = "В очереди"
                 )
             }
             try {
-                val results = withContext(Dispatchers.IO) {
-                    com.wdtt.client.HashCheckHelper.checkHashes(
-                        context = context,
-                        hashes = checkableHashes,
-                        captchaMode = captchaMode,
-                        vkAnonPath = vkAnonPath,
-                        goDnsArg = goDnsArg,
-                        onUpdate = { slot, result ->
-                            scope.launch(Dispatchers.Main) {
-                                checkResults = checkResults + (slot to result)
-                            }
+                checkResults = HashCheckHelper.checkHashes(
+                    context = context,
+                    hashes = checkableHashes,
+                    captchaMode = captchaMode,
+                    vkAnonPath = vkAnonPath,
+                    goDnsArg = goDnsArg,
+                    useVkAccount = useVkAccount,
+                    onUpdate = { slot, result ->
+                        withContext(Dispatchers.Main.immediate) {
+                            checkResults = checkResults + (slot to result)
                         }
-                    )
-                }
-                checkResults = results
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 val message = e.message ?: "Сбой диагностики"
                 checkResults = checkableHashes.associate { (slot, hash) ->
-                    slot to (checkResults[slot] ?: com.wdtt.client.HashCheckResult(
-                        hash = hash,
-                        status = "error",
-                        message = message
-                    ))
+                    val result = checkResults[slot]?.takeUnless {
+                        it.status in setOf("pending", "checking", "solving_captcha")
+                    }
+                    slot to (result ?: HashCheckResult(hash, "error", message))
                 }
             } finally {
                 isChecking = false
@@ -4351,7 +3940,7 @@ fun HashesDialog(
                         )
                     } else {
                         Text(
-                            "Для автогенерации хешей включите «Вход через аккаунт VK» на вкладке «Туннель» и войдите в VK",
+                            "Для автогенерации хешей войдите в аккаунт в разделе «ВКонтакте»",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -4371,7 +3960,9 @@ fun HashesDialog(
                             result = checkResults[idx + 1],
                             enabled = !isChecking && !isGenerating,
                             onValueChange = { raw ->
-                                onChange(stripVkUrlStatic(raw.filter { c -> c != ' ' && c != '\n' }))
+                                val hash = stripVkUrlStatic(raw.filter { c -> c != ' ' && c != '\n' })
+                                if (hash != currentHashes[idx]) checkResults = checkResults - (idx + 1)
+                                onChange(hash)
                             },
                             onCopy = {
                                 val cleaned = stripVkUrlStatic(value)
@@ -4407,7 +3998,7 @@ fun HashesDialog(
                         HopletSecondaryButton(
                             onClick = { startHashCheck() },
                             modifier = Modifier.weight(1f),
-                            enabled = checkableHashes.isNotEmpty() && !tunnelBusy,
+                            enabled = checkableHashes.isNotEmpty() && !tunnelBusy && !isGenerating,
                             contentPadding = PaddingValues(horizontal = 10.dp)
                         ) {
                             Icon(Icons.Default.Verified, null, modifier = Modifier.size(16.dp))
@@ -4425,10 +4016,10 @@ fun HashesDialog(
                             onSave(h1, h2, h3, h4)
                         },
                         modifier = Modifier.weight(1f),
-                        enabled = h1.isNotBlank() && h1.length >= 16 && !isChecking,
+                        enabled = h1.isNotBlank() && h1.length >= 16 && !isChecking && !isGenerating && !saving,
                         contentPadding = PaddingValues(horizontal = 10.dp)
                     ) {
-                        Text("Сохранить", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(if (saving) "Сохраняем…" else "Сохранить", fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 }
             }
@@ -4442,7 +4033,7 @@ private fun HashSlotCard(
     label: String,
     required: Boolean,
     value: String,
-    result: com.wdtt.client.HashCheckResult?,
+    result: HashCheckResult?,
     enabled: Boolean,
     onValueChange: (String) -> Unit,
     onCopy: () -> Unit,
@@ -4453,15 +4044,8 @@ private fun HashSlotCard(
         isShort -> "короткий"
         result == null -> null
         else -> when (result.status) {
-            "ok" -> "живой"
-            "dead" -> "закрыт"
-            "captcha" -> "капча"
-            "limited" -> "лимит"
-            "network" -> "сеть"
-            "checking", "solving_captcha" -> "…"
-            "pending" -> "…"
-            "cancelled" -> "стоп"
-            else -> "ошибка"
+            "checking", "solving_captcha", "pending" -> "…"
+            else -> HashCheckHelper.statusLabel(result.status)
         }
     }
     val statusColor = when {
@@ -4492,7 +4076,7 @@ private fun HashSlotCard(
         supportingText = when {
             isShort -> {{ Text("мин. 16 символов", color = MaterialTheme.colorScheme.error) }}
             result != null && result.status !in setOf("pending", "checking", "solving_captcha") -> {
-                { Text(result.message, maxLines = 1) }
+                { Text(result.message, maxLines = if (result.status == "auth_required") 2 else 1) }
             }
             else -> null
         },
@@ -4982,6 +4566,7 @@ private fun GoDnsSettingsSection(
     goDnsPreset: String,
     goDnsCustomInput: String,
     goDnsDohCustomInput: String,
+    probeHost: String,
     tunnelBusy: Boolean,
     onPresetChange: (String) -> Unit,
     onCustomChange: (String) -> Unit,
@@ -4989,8 +4574,8 @@ private fun GoDnsSettingsSection(
 ) {
     var expanded by remember { mutableStateOf(false) }
     var isCheckingDns by remember { mutableStateOf(false) }
-    var checkResultText by remember { mutableStateOf<String?>(null) }
-    var checkResultOk by remember { mutableStateOf(false) }
+    var checkResultText by remember(probeHost) { mutableStateOf<String?>(null) }
+    var checkResultOk by remember(probeHost) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     val udpPresets = remember {
@@ -5035,12 +4620,12 @@ private fun GoDnsSettingsSection(
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
-            "DNS для VK",
+            "DNS туннеля",
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold
         )
         Text(
-            "Резолв login.vk.ru и api.vk.me при подключении.",
+            "Используется для разрешения доменов VK и VK Teams при подключении.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -5171,6 +4756,7 @@ private fun GoDnsSettingsSection(
                             preset = goDnsPreset,
                             customRaw = goDnsCustomInput,
                             dohCustomRaw = goDnsDohCustomInput,
+                            host = probeHost,
                         )
                         checkResultOk = result.reachable
                         checkResultText = if (result.reachable) {

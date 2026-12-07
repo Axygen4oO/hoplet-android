@@ -1,6 +1,7 @@
 package com.wdtt.client
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -19,7 +20,7 @@ internal const val ACTION_RESUME_APP_UPDATE = "com.wdtt.client.action.RESUME_APP
 internal const val ACTION_PAUSE_APP_UPDATE = "com.wdtt.client.action.PAUSE_APP_UPDATE"
 internal const val ACTION_CANCEL_APP_UPDATE = "com.wdtt.client.action.CANCEL_APP_UPDATE"
 internal const val ACTION_RETRY_APP_UPDATE = "com.wdtt.client.action.RETRY_APP_UPDATE"
-internal const val ACTION_INSTALL_APP_UPDATE = "com.wdtt.client.action.INSTALL_APP_UPDATE"
+internal const val ACTION_OPEN_DOWNLOADED_UPDATE = "com.wdtt.client.action.OPEN_DOWNLOADED_UPDATE"
 internal const val ACTION_CLEAR_APP_UPDATE = "com.wdtt.client.action.CLEAR_APP_UPDATE"
 internal const val ACTION_RESTORE_APP_UPDATE = "com.wdtt.client.action.RESTORE_APP_UPDATE"
 
@@ -109,6 +110,7 @@ data class AppUpdateDownloadSnapshot(
     val lastVerifiedSha256: String = "",
     val statusMessage: String = "",
     val rangeSupported: Boolean = false,
+    val partialEtag: String = "",
     val autoResumeOnNetwork: Boolean = false,
     val mandatory: Boolean = false,
     val isDraft: Boolean = false,
@@ -242,7 +244,10 @@ fun retryAppUpdateDownload(context: Context) {
 }
 
 fun requestInstallDownloadedUpdate(context: Context) {
-    startAppUpdateService(context, ACTION_INSTALL_APP_UPDATE)
+    val activity = generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+        .filterIsInstance<MainActivity>()
+        .firstOrNull()
+    activity?.installDownloadedUpdate()
 }
 
 fun clearAppUpdateDownload(context: Context) {
@@ -340,6 +345,7 @@ internal fun encodeAppUpdateSnapshot(snapshot: AppUpdateDownloadSnapshot): Strin
     put("lastVerifiedSha256", snapshot.lastVerifiedSha256)
     put("statusMessage", snapshot.statusMessage)
     put("rangeSupported", snapshot.rangeSupported)
+    put("partialEtag", snapshot.partialEtag)
     put("autoResumeOnNetwork", snapshot.autoResumeOnNetwork)
     put("mandatory", snapshot.mandatory)
     put("isDraft", snapshot.isDraft)
@@ -382,6 +388,7 @@ internal fun decodeAppUpdateSnapshot(raw: String?): AppUpdateDownloadSnapshot {
             lastVerifiedSha256 = json.optString("lastVerifiedSha256"),
             statusMessage = json.optString("statusMessage"),
             rangeSupported = json.optBoolean("rangeSupported"),
+            partialEtag = json.optString("partialEtag"),
             autoResumeOnNetwork = json.optBoolean("autoResumeOnNetwork"),
             mandatory = json.optBoolean("mandatory", false),
             isDraft = json.optBoolean("isDraft", false),

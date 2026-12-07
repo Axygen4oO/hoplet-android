@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"math/rand"
 	"net"
@@ -14,8 +15,49 @@ import (
 const workersPerGroup = 9
 const allocateGateInterval = 100 * time.Millisecond
 
+var errNoGuestCallLink = errors.New("ни одно приглашение не дало доступ к TURN для гостя")
+
+func callLinkUnavailableForGuest(err error) bool {
+	if _, ok := asCallUnavailableError(err); ok {
+		return true
+	}
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "call requires auth")
+}
+
+func fetchGroupTurnCredentials(
+	ctx context.Context,
+	groupID int,
+	hashes []string,
+	hashIndex int,
+	tryGuestAlternatives bool,
+	fetch func(context.Context, string, int) (string, string, []string, error),
+) (string, *Credentials, error) {
+	attempts := 1
+	if tryGuestAlternatives {
+		attempts = len(hashes)
+	}
+	streamID := groupID * 100
+	for offset := 0; offset < attempts; offset++ {
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		index := (hashIndex + offset) % len(hashes)
+		hash := hashes[index]
+		log.Printf("[ГРУППА #%d] Запрашиваем параметры TURN для приглашения №%d", groupID, index+1)
+		user, pass, urls, err := fetch(ctx, hash, streamID)
+		if err == nil {
+			return hash, &Credentials{User: user, Pass: pass, TurnURLs: urls, CacheStreamID: streamID}, nil
+		}
+		if !tryGuestAlternatives || !callLinkUnavailableForGuest(err) {
+			return "", nil, err
+		}
+		log.Printf("[ГРУППА #%d] Гостевой доступ по приглашению №%d недоступен", groupID, index+1)
+	}
+	return "", nil, errNoGuestCallLink
+}
+
 // WorkerGroup:
-// Запускает 9 потоков с одними кредами. Ротации нет — работает до смерти воркеров.
+// Воркеры одной группы используют общие параметры TURN.
 func WorkerGroup(
 	ctx context.Context,
 	groupID int,
@@ -32,6 +74,7 @@ func WorkerGroup(
 	stats *Stats,
 	waitReady <-chan struct{},
 	signalReady chan<- struct{},
+	cancelGroups context.CancelFunc,
 ) {
 	// Каскадный запуск: ждем свою очередь
 	if waitReady != nil {
@@ -43,11 +86,6 @@ func WorkerGroup(
 		}
 	}
 
-	var configSent int32
-	if !getConfig {
-		configSent = 1
-	}
-
 	// Doze-mode пауза
 	for atomic.LoadInt32(pauseFlag) != 0 {
 		if ctx.Err() != nil {
@@ -56,24 +94,50 @@ func WorkerGroup(
 		time.Sleep(1 * time.Second)
 	}
 
-	hash := tp.Hashes[hashIndex%len(tp.Hashes)]
-	shortHash := hash
-	if len(shortHash) > 8 {
-		shortHash = shortHash[:8]
-	}
-	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
-
-	credStreamID := groupID * 100
-	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
+	var hash string
 	var creds *Credentials
-	if err == nil {
-		creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
-	} else {
-		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
-		return
+	var err error
+	fetchCreds := GetCreds
+	if tp.VKWorkerAccounts {
+		fetchCreds = func(ctx context.Context, link string, _ int) (string, string, []string, error) {
+			return requestWorkerTurnCreds(ctx, link, groupID)
+		}
 	}
-
-	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
+	tryGuestAlternatives := getConfig && getVkAuthMode() == "anonymous"
+	hash, creds, err = fetchGroupTurnCredentials(ctx, groupID, tp.Hashes, hashIndex, tryGuestAlternatives, fetchCreds)
+	for delay := 5 * time.Second; err != nil; delay = min(2*delay, time.Minute) {
+		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
+		if getConfig && errors.Is(err, errNoGuestCallLink) {
+			log.Print("VK_GUEST_LINKS_UNAVAILABLE")
+			cancelGroups()
+			return
+		}
+		if signalReady != nil {
+			close(signalReady)
+			signalReady = nil
+		}
+		if tp.VKWorkerAccounts {
+			return // An interactive login failure requires user action.
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		hash, creds, err = fetchGroupTurnCredentials(ctx, groupID, tp.Hashes, hashIndex, tryGuestAlternatives, fetchCreds)
+	}
+	if tp.VKWorkerAccounts {
+		getConfig = tp.workerConfigClaimed.CompareAndSwap(false, true)
+	}
+	var configSent int32
+	if !getConfig {
+		configSent = 1
+	}
+	var credStreamID int
+	if creds != nil {
+		credStreamID = creds.CacheStreamID
+		log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
+	}
 
 	var configRequestInFlight int32
 	var wg sync.WaitGroup
@@ -93,10 +157,10 @@ func WorkerGroup(
 		}
 
 		getStreamCache(credStreamID).invalidate(credStreamID)
-		if getVkAuthMode() == "account" {
+		if getVkAuthMode() == "account" && !tp.VKWorkerAccounts {
 			invalidateInjectedTurnCreds(hash)
 		}
-		u, p, urls, refreshErr := GetCreds(ctx, hash, credStreamID)
+		u, p, urls, refreshErr := fetchCreds(ctx, hash, credStreamID)
 		if refreshErr != nil {
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false
@@ -148,19 +212,18 @@ func WorkerGroup(
 					return
 				}
 
-				getConf := false
+				var getConf bool
 				if shouldGetConfig && atomic.LoadInt32(&configSent) == 0 {
 					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
 				}
-				var cc chan<- string
-				if getConf {
-					cc = configCh
-				}
-
 				credsMu.RLock()
 				credsSnapshot := *creds
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
+				var cc chan<- string
+				if getConf {
+					cc = configCh
+				}
 
 				configDelivered, sessErr := RunSession(ctx, tp, peer, d, localPort,
 					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
@@ -214,7 +277,7 @@ func WorkerGroup(
 
 					attempt++
 					if isTurnQuota {
-						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана (один аккаунт VK = мало слотов), ждём: %s", wid, errStr)
+						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана, ждём: %s", wid, errStr)
 					} else if turnAllocAttrMissing {
 						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN Allocate attribute-not-found")
@@ -298,14 +361,18 @@ func normalizeVKJoinHash(input string) string {
 
 // TurnParams — конфигурация TURN
 type TurnParams struct {
-	Host         string
-	Port         string
-	Hashes       []string
-	WrapKey      []byte // Password-derived WRAP key (32 bytes), nil = disabled
-	ObfsMode     string // "audio" or "video" — RTP masking mode
-	NoTLS        bool   // Direct UDP mode without DTLS/TURN relay
-	RawMode      bool   // Raw-IP mode without WireGuard
-	TCPTransport bool   // TURN over TCP instead of UDP
+	configReady         chan struct{}
+	configOnce          sync.Once
+	workerConfigClaimed atomic.Bool
+	VKWorkerAccounts    bool
+	Host                string
+	Port                string
+	Hashes              []string
+	WrapKey             []byte // Password-derived WRAP key (32 bytes), nil = disabled
+	ObfsMode            string // "audio" or "video" — RTP masking mode
+	NoTLS               bool   // Direct UDP mode without DTLS/TURN relay
+	RawMode             bool   // Raw-IP mode without WireGuard
+	TCPTransport        bool   // TURN over TCP instead of UDP
 }
 
 // Credentials — учетные данные TURN

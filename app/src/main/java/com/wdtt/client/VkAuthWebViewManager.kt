@@ -27,6 +27,8 @@ import android.net.http.SslError
 import android.os.Message
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
+import androidx.webkit.WebViewCompat
+import androidx.webkit.ProfileStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -67,6 +69,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -149,7 +153,14 @@ private object VkAuthJoinScripts {
             if (window.__wdtt_auto_join_ready) return;
             window.__wdtt_auto_join_ready = true;
             window.__wdtt_auto_join_clicks = 0;
-            window.__wdtt_auto_join_done = false;
+            var clicked = {};
+
+            function isCallInvitation() {
+                var location = window.location;
+                return location.protocol === 'https:' &&
+                    /^(m\.)?vk\.(ru|com)$/.test(location.hostname) &&
+                    /^\/call\/join\/[^/]+\/?$/.test(location.pathname);
+            }
 
             var rejectPhrases = [
                 'открыть в приложении',
@@ -168,6 +179,8 @@ private object VkAuthJoinScripts {
             }
 
             function scoreElement(el) {
+                if (el.closest(':disabled, [aria-disabled="true"], [hidden]') ||
+                    el.getClientRects().length === 0 || window.getComputedStyle(el).visibility !== 'visible') return -1;
                 var text = elementText(el);
                 if (!text || text.length > 120) return -1;
                 for (var r = 0; r < rejectPhrases.length; r++) {
@@ -181,10 +194,17 @@ private object VkAuthJoinScripts {
                 if (text.indexOf('continue in browser') !== -1) return 85 - Math.min(text.length, 80);
                 if (text.indexOf('присоединиться к звонку через браузер') !== -1) return 70;
                 if (text.indexOf('присоединиться через браузер') !== -1) return 65;
+                if (text === 'присоединиться' || text === 'join' || text === 'join call' ||
+                    text === 'присоединиться к звонку') return 60;
                 if (text.indexOf('войти в звонок') !== -1) return 50;
                 if (text === 'продолжить' || text === 'continue') return 40;
                 if (text.indexOf('продолжить') !== -1 && text.length <= 25) return 35;
                 return -1;
+            }
+
+            function actionFor(text, score) {
+                if (text.indexOf('браузер') !== -1 || text.indexOf('browser') !== -1) return 'browser';
+                return score >= 50 ? 'join' : 'continue';
             }
 
             function hasBetterChild(el, parentScore) {
@@ -207,6 +227,7 @@ private object VkAuthJoinScripts {
                     var el = nodes[i];
                     var sc = scoreElement(el);
                     if (sc < minScore) continue;
+                    if (clicked[actionFor(elementText(el), sc)]) continue;
                     if (hasBetterChild(el, sc)) continue;
                     var tlen = elementText(el).length;
                     if (sc > bestScore || (sc === bestScore && tlen < bestLen)) {
@@ -218,20 +239,17 @@ private object VkAuthJoinScripts {
                 return best ? { el: best, score: bestScore, text: elementText(best) } : null;
             }
 
-            function fireClick(el) {
-                try { el.click(); } catch (e1) {}
-                try {
-                    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                } catch (e2) {}
-            }
-
             window.__wdtt_autoJoinTry = function() {
-                if (window.__wdtt_auto_join_done) return '';
+                if (clicked.join || !isCallInvitation()) return '';
                 var pick = pickBest(50) || pickBest(35);
                 if (!pick) return '';
-                fireClick(pick.el);
+                var action = actionFor(pick.text, pick.score);
+                clicked[action] = true;
+                try { pick.el.click(); } catch (e) {
+                    delete clicked[action];
+                    return '';
+                }
                 window.__wdtt_auto_join_clicks = (window.__wdtt_auto_join_clicks || 0) + 1;
-                window.__wdtt_auto_join_done = true;
                 return 'clicked(score=' + pick.score + '):' + pick.text.substring(0, 60);
             };
 
@@ -254,7 +272,8 @@ private object VkAuthJoinScripts {
         "(function(){ return (window.__wdtt_autoJoinTry && window.__wdtt_autoJoinTry()) || ''; })();"
 
     const val AUTO_JOIN_RESET =
-        "window.__wdtt_auto_join_clicks=0; window.__wdtt_auto_join_ready=false; window.__wdtt_auto_join_done=false;"
+        "if(window.__wdtt_auto_join_observer)window.__wdtt_auto_join_observer.disconnect();" +
+            "window.__wdtt_auto_join_observer=null; window.__wdtt_auto_join_ready=false; window.__wdtt_autoJoinTry=null;"
 
     const val PAGE_404_CHECK =
         "(function(){var t=document.body?document.body.innerText:'';return t.indexOf('Такой страницы нет')!==-1||t.indexOf('Страница не найдена')!==-1?'404':'';})();"
@@ -264,11 +283,40 @@ object VkAuthWebViewManager {
     private const val TAG = "VkAuthWV"
     private const val AUTH_TIMEOUT_MS = 5 * 60_000L
     private const val SILENT_AUTH_TIMEOUT_MS = 28_000L
+    private const val WORKER_AUTH_TIMEOUT_MS = 150_000L
     private const val NOTIFICATION_ID = 9002
     private const val CHANNEL_ID = "vk_auth_channel"
 
     const val EXTRA_MODE = "authMode"
     const val EXTRA_JOIN_HASH = "joinHash"
+    internal const val EXTRA_WORKER_SLOT = "workerSlot"
+
+    internal fun supportsWorkerAccounts(): Boolean = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+
+    private fun workerProfileName(slot: Int): String = "hoplet-vk-worker-$slot"
+
+    internal fun authCookies(slot: Int?): CookieManager = if (slot == null) CookieManager.getInstance()
+        else ProfileStore.getInstance().getOrCreateProfile(workerProfileName(slot)).cookieManager
+
+    internal fun setWorkerProfile(webView: WebView, slot: Int?) {
+        if (slot != null) WebViewCompat.setProfile(webView, workerProfileName(slot))
+    }
+
+    internal fun readyWorkerSlots(): List<Int> {
+        if (!supportsWorkerAccounts()) return emptyList()
+        return (1..SettingsStore.MAX_VK_WORKER_ACCOUNTS).mapNotNull { slot ->
+            val profile = ProfileStore.getInstance().getProfile(workerProfileName(slot)) ?: return@mapNotNull null
+            slot.takeIf { vkRemixSid(profile.cookieManager).isNotBlank() }
+        }
+    }
+
+    internal suspend fun removeWorkerSession(slot: Int) = authMutex.withLock {
+        val cookies = authCookies(slot)
+        val done = CompletableDeferred<Unit>()
+        cookies.removeAllCookies { done.complete(Unit) }
+        done.await()
+        cookies.flush()
+    }
 
     val authMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -279,13 +327,14 @@ object VkAuthWebViewManager {
     var pendingIntentToStart: Intent? = null
 
     /** Вход в аккаунт VK без присоединения к звонку (кнопка на главной). */
-    suspend fun loginOnly(context: Context): Result<Unit> {
+    suspend fun loginOnly(context: Context, workerSlot: Int? = null): Result<Unit> {
         return authMutex.withLock {
             val deferred = CompletableDeferred<Result<Unit>>()
             pendingLoginResult.getAndSet(deferred)?.cancel()
 
             val intent = Intent(context, VkAuthActivity::class.java).apply {
                 putExtra(EXTRA_MODE, VkAuthScreenMode.LOGIN.name)
+                workerSlot?.let { putExtra(EXTRA_WORKER_SLOT, it) }
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -294,7 +343,7 @@ object VkAuthWebViewManager {
                 )
             }
             pendingIntentToStart = intent
-            showAuthNotification(context, VkAuthScreenMode.LOGIN, null)
+            showAuthNotification(context, VkAuthScreenMode.LOGIN, null, workerSlot)
 
             if (MainActivity.isForeground) {
                 context.startActivity(intent)
@@ -317,21 +366,29 @@ object VkAuthWebViewManager {
         }
     }
 
+    internal suspend fun authenticateWorker(context: Context, hash: String, slot: Int): Result<VkTurnCreds> =
+        withTimeoutOrNull(WORKER_AUTH_TIMEOUT_MS) { authenticateCall(context, hash, slot) }
+            ?: Result.failure(IllegalStateException("Истекло время входа аккаунта $slot в звонок VK"))
+
     /**
      * Присоединение к звонку и получение TURN.
      * Сначала тихий режим (только логи), видимый WebView — если тихий не сработал
      * или нет сессии VK.
      */
-    suspend fun authenticate(context: Context, hash: String): Result<VkTurnCreds> {
+    suspend fun authenticate(context: Context, hash: String): Result<VkTurnCreds> = authenticateCall(context, hash)
+
+    private suspend fun authenticateCall(context: Context, hash: String, workerSlot: Int? = null): Result<VkTurnCreds> {
         val cleanHash = stripVkUrlStatic(hash.trim())
         if (cleanHash.length < 8) {
             return Result.failure(IllegalArgumentException("Некорректный VK-хеш"))
         }
 
-        if (hasVkSessionCookie()) {
+        val hasSession = if (workerSlot == null) hasVkSessionCookie()
+        else withContext(Dispatchers.Main) { vkRemixSid(authCookies(workerSlot)).isNotBlank() }
+        if (hasSession) {
             logAuth("Тихий вход в звонок…")
             val silent = authMutex.withLock {
-                silentJoinWithHeadlessWebView(context.applicationContext, cleanHash)
+                silentJoinWithHeadlessWebView(context.applicationContext, cleanHash, workerSlot)
             }
             if (silent.isSuccess) {
                 return silent
@@ -340,25 +397,31 @@ object VkAuthWebViewManager {
             if (err is CancellationException) throw err
             val reason = err?.message?.take(80) ?: "timeout"
             logAuth("Тихий вход не удался ($reason) — WebView", verbose = true)
-            logAuth("Открываем WebView…")
         } else {
             logAuth("Нет сессии VK — нужен вход")
         }
 
-        return runJoinCall(context, cleanHash)
+        return runJoinCall(context, cleanHash, workerSlot)
     }
 
     private suspend fun runJoinCall(
         context: Context,
         cleanHash: String,
+        workerSlot: Int?,
     ): Result<VkTurnCreds> {
         return authMutex.withLock {
+            if (workerSlot != null && !NotificationHelper.areNotificationsEnabled(context)) {
+                val message = "Для ручного подтверждения входа аккаунта VK $workerSlot разрешите уведомления Hoplet"
+                logAuth(message, isError = true)
+                return@withLock Result.failure(IllegalStateException(message))
+            }
             val deferred = CompletableDeferred<Result<VkTurnCreds>>()
             pendingTurnResult.getAndSet(deferred)?.cancel()
 
             val intent = Intent(context, VkAuthActivity::class.java).apply {
                 putExtra(EXTRA_MODE, VkAuthScreenMode.JOIN_CALL.name)
                 putExtra(EXTRA_JOIN_HASH, cleanHash)
+                workerSlot?.let { putExtra(EXTRA_WORKER_SLOT, it) }
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -366,20 +429,14 @@ object VkAuthWebViewManager {
                         Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
                 )
             }
-            pendingIntentToStart = intent
-            showAuthNotification(context, VkAuthScreenMode.JOIN_CALL, cleanHash)
-
-            if (MainActivity.isForeground) {
-                try {
-                    context.startActivity(intent)
-                } catch (e: Exception) {
-                    pendingTurnResult.set(null)
-                    pendingIntentToStart = null
-                    return@withLock Result.failure(e)
-                }
-            }
-
+            pendingIntentToStart = intent.takeIf { workerSlot == null }
             try {
+                showAuthNotification(context, VkAuthScreenMode.JOIN_CALL, cleanHash, workerSlot)
+                if (workerSlot != null) {
+                    logAuth("Подтверждение входа аккаунта VK $workerSlot доступно из уведомления")
+                } else if (MainActivity.isForeground) {
+                    context.startActivity(intent)
+                }
                 withTimeout(AUTH_TIMEOUT_MS) {
                     deferred.await()
                 }
@@ -406,8 +463,11 @@ object VkAuthWebViewManager {
     private suspend fun silentJoinWithHeadlessWebView(
         context: Context,
         hash: String,
+        workerSlot: Int? = null,
     ): Result<VkTurnCreds> {
-        if (!hasVkSessionCookie()) {
+        val cookies = if (workerSlot == null) CookieManager.getInstance()
+        else withContext(Dispatchers.Main) { authCookies(workerSlot) }
+        if (vkRemixSid(cookies).isBlank()) {
             return Result.failure(IllegalStateException("Нет сессии VK"))
         }
 
@@ -499,6 +559,9 @@ object VkAuthWebViewManager {
                 delay(500)
                 if (runId == autoJoinRunId && !clicked.get()) {
                     logAuth("Автоклик: кнопка не найдена (тихий режим)", isError = true)
+                    if (workerSlot != null) {
+                        finishWith(Result.failure(IllegalStateException("Кнопка входа в звонок VK не найдена")))
+                    }
                 }
             }
         }
@@ -530,7 +593,8 @@ object VkAuthWebViewManager {
                 val wv = WebView(context)
                 webViewRef = wv
                 wv.apply {
-                    applyAuthWebSettings(this, context, 0)
+                    setWorkerProfile(this, workerSlot)
+                    applyAuthWebSettings(this, context, 0, cookies, workerSlot)
                     addJavascriptInterface(object {
                         @JavascriptInterface
                         fun onDebugLog(message: String) {
@@ -584,7 +648,7 @@ object VkAuthWebViewManager {
                             error: SslError?
                         ) {
                             val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                            if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
+                            if (workerSlot == null && (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru"))) {
                                 handler?.proceed()
                             } else {
                                 handler?.cancel()
@@ -612,8 +676,8 @@ object VkAuthWebViewManager {
         }
 
         try {
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().flush()
+            cookies.setAcceptCookie(true)
+            cookies.flush()
             if (Looper.myLooper() == Looper.getMainLooper()) createAction.run()
             else mainHandler.post(createAction)
 
@@ -779,8 +843,7 @@ object VkAuthWebViewManager {
         }.distinct().joinToString("; ")
     }
 
-    internal fun vkRemixSid(): String {
-        val cm = CookieManager.getInstance()
+    internal fun vkRemixSid(cm: CookieManager = CookieManager.getInstance()): String {
         val raw = listOf(
             cm.getCookie("https://vk.com"),
             cm.getCookie("https://vk.ru"),
@@ -797,8 +860,7 @@ object VkAuthWebViewManager {
             .orEmpty()
     }
 
-    fun clearVkAuthCookies() {
-        val cm = CookieManager.getInstance()
+    fun clearVkAuthCookies(cm: CookieManager = CookieManager.getInstance()) {
         cm.removeAllCookies(null)
         cm.flush()
     }
@@ -834,7 +896,13 @@ object VkAuthWebViewManager {
         return WebSettings.getDefaultUserAgent(context)
     }
 
-    fun applyAuthWebSettings(webView: WebView, context: Context, loginAttempt: Int) {
+    fun applyAuthWebSettings(
+        webView: WebView,
+        context: Context,
+        loginAttempt: Int,
+        cookies: CookieManager = CookieManager.getInstance(),
+        workerSlot: Int? = null,
+    ) {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -846,7 +914,7 @@ object VkAuthWebViewManager {
             cacheMode = WebSettings.LOAD_DEFAULT
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(true)
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            mixedContentMode = if (workerSlot == null) WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE else WebSettings.MIXED_CONTENT_NEVER_ALLOW
             userAgentString = authUserAgent(context, loginAttempt)
         }
         try {
@@ -856,7 +924,7 @@ object VkAuthWebViewManager {
             }
         } catch (_: Exception) {
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        cookies.setAcceptThirdPartyCookies(webView, true)
     }
 
     internal const val LOGIN_ERROR_WATCHER_JS = """
@@ -881,7 +949,7 @@ object VkAuthWebViewManager {
         })();
     """
 
-    private fun showAuthNotification(context: Context, mode: VkAuthScreenMode, hash: String?) {
+    private fun showAuthNotification(context: Context, mode: VkAuthScreenMode, hash: String?, workerSlot: Int? = null) {
         if (MainActivity.isForeground) return
         if (!NotificationHelper.areNotificationsEnabled(context)) return
         NotificationHelper.ensureAuxChannel(
@@ -894,6 +962,7 @@ object VkAuthWebViewManager {
         val openIntent = Intent(context, VkAuthActivity::class.java).apply {
             putExtra(EXTRA_MODE, mode.name)
             if (hash != null) putExtra(EXTRA_JOIN_HASH, hash)
+            workerSlot?.let { putExtra(EXTRA_WORKER_SLOT, it) }
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val openPendingIntent = PendingIntent.getActivity(
@@ -905,12 +974,13 @@ object VkAuthWebViewManager {
         )
         val body = when (mode) {
             VkAuthScreenMode.LOGIN -> "Войдите в аккаунт VK"
-            VkAuthScreenMode.JOIN_CALL -> "Подтверждаем вход в звонок…"
+            VkAuthScreenMode.JOIN_CALL -> if (workerSlot == null) "Подтверждаем вход в звонок…"
+                else "Нажмите, чтобы подтвердить вход в звонок"
             VkAuthScreenMode.TOKEN -> "Получаем доступ VK API…"
         }
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Требуется вход в VK")
+            .setContentTitle(workerSlot?.let { "Требуется вход в VK для аккаунта $it" } ?: "Требуется вход в VK")
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPendingIntent)
@@ -926,12 +996,15 @@ object VkAuthWebViewManager {
     }
 
     fun encodeTurnCredsPayload(hash: String, creds: VkTurnCreds): String {
+        return "TURN_CREDS|$hash|${encodeTurnCreds(creds)}\n"
+    }
+
+    internal fun encodeTurnCreds(creds: VkTurnCreds): String {
         val json = JSONObject()
         json.put("u", creds.username)
         json.put("p", creds.password)
         json.put("urls", JSONArray(creds.urls))
-        val b64 = Base64.encodeToString(json.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        return "TURN_CREDS|$hash|$b64\n"
+        return Base64.encodeToString(json.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
     }
 
     internal fun logAuth(message: String, isError: Boolean = false, verbose: Boolean = false) {
@@ -941,6 +1014,8 @@ object VkAuthWebViewManager {
 }
 
 class VkAuthActivity : ComponentActivity() {
+    private var workerSlot: Int? = null
+    private val authCookies by lazy { VkAuthWebViewManager.authCookies(workerSlot) }
     private lateinit var screenMode: VkAuthScreenMode
     private var loginHandled = false
     private var joinHash = ""
@@ -1099,6 +1174,7 @@ class VkAuthActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        workerSlot = intent.getIntExtra(VkAuthWebViewManager.EXTRA_WORKER_SLOT, 0).takeIf { it > 0 }
         enableEdgeToEdge()
         VkAuthWebViewManager.activeActivity = this
 
@@ -1115,8 +1191,8 @@ class VkAuthActivity : ComponentActivity() {
             return
         }
 
-        awaitingLoginBeforeJoin =
-            screenMode == VkAuthScreenMode.JOIN_CALL && !VkAuthWebViewManager.hasVkSessionCookie()
+        val hasSession = VkAuthWebViewManager.vkRemixSid(authCookies).isNotBlank()
+        awaitingLoginBeforeJoin = screenMode == VkAuthScreenMode.JOIN_CALL && !hasSession
 
         val startUrl = when (screenMode) {
             VkAuthScreenMode.LOGIN -> VkAuthWebViewManager.loginStartUrl(0)
@@ -1136,10 +1212,10 @@ class VkAuthActivity : ComponentActivity() {
             }
         }
 
-        CookieManager.getInstance().setAcceptCookie(true)
+        authCookies.setAcceptCookie(true)
         VkAuthWebViewManager.logAuth(
             "WebView: mode=$screenMode, url=$startUrl, " +
-                "vkCookie=${VkAuthWebViewManager.hasVkSessionCookie()}, awaitingLogin=$awaitingLoginBeforeJoin",
+                "vkCookie=$hasSession, awaitingLogin=$awaitingLoginBeforeJoin",
             verbose = true,
         )
 
@@ -1158,7 +1234,7 @@ class VkAuthActivity : ComponentActivity() {
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = statusText,
+                                    text = workerSlot?.let { "Аккаунт VK $it · $statusText" } ?: statusText,
                                     modifier = Modifier
                                         .weight(1f)
                                         .padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 8.dp),
@@ -1183,6 +1259,7 @@ class VkAuthActivity : ComponentActivity() {
                                 modifier = Modifier.fillMaxSize(),
                                 factory = { ctx ->
                                     WebView(ctx).apply {
+                                        VkAuthWebViewManager.setWorkerProfile(this, workerSlot)
                                         webViewRef = this
                                         setBackgroundColor(android.graphics.Color.WHITE)
                                         layoutParams = ViewGroup.LayoutParams(
@@ -1192,7 +1269,9 @@ class VkAuthActivity : ComponentActivity() {
                                         VkAuthWebViewManager.applyAuthWebSettings(
                                             this,
                                             ctx,
-                                            loginFlowAttempt
+                                            loginFlowAttempt,
+                                            authCookies,
+                                            workerSlot,
                                         )
 
                                         addJavascriptInterface(object {
@@ -1237,6 +1316,7 @@ class VkAuthActivity : ComponentActivity() {
                                                 super.onPageStarted(view, url, favicon)
                                                 loginRetryInProgress = false
                                                 if (screenMode == VkAuthScreenMode.JOIN_CALL) {
+                                                    if (workerSlot != null && isOnVkLoginFlow(url)) awaitingLoginBeforeJoin = true
                                                     resetAutoJoinForNewPage(view)
                                                     view?.evaluateJavascript(interceptorJSCode, null)
                                                 }
@@ -1284,7 +1364,7 @@ class VkAuthActivity : ComponentActivity() {
                                                 error: SslError?
                                             ) {
                                                 val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                                                if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
+                                                if (workerSlot == null && (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru"))) {
                                                     handler?.proceed()
                                                 } else {
                                                     handler?.cancel()
@@ -1391,10 +1471,10 @@ class VkAuthActivity : ComponentActivity() {
             "Вход VK: ошибка «$reason», пробуем вариант ${loginFlowAttempt + 1}/3 → $nextUrl",
             verbose = true,
         )
-        VkAuthWebViewManager.clearVkAuthCookies()
+        VkAuthWebViewManager.clearVkAuthCookies(authCookies)
         val wv = webViewRef
         if (wv != null) {
-            VkAuthWebViewManager.applyAuthWebSettings(wv, applicationContext, loginFlowAttempt)
+            VkAuthWebViewManager.applyAuthWebSettings(wv, applicationContext, loginFlowAttempt, authCookies, workerSlot)
             wv.evaluateJavascript(
                 "window.__wdtt_login_err_watch=false;",
                 null
@@ -1406,7 +1486,7 @@ class VkAuthActivity : ComponentActivity() {
 
     private fun checkLoginThenOpenJoin(view: WebView?, pageUrl: String?) {
         if (!awaitingLoginBeforeJoin || screenMode != VkAuthScreenMode.JOIN_CALL) return
-        val sid = VkAuthWebViewManager.vkRemixSid()
+        val sid = VkAuthWebViewManager.vkRemixSid(authCookies)
         if (sid.length < 8) return
 
         val url = pageUrl.orEmpty().lowercase()
@@ -1448,13 +1528,14 @@ class VkAuthActivity : ComponentActivity() {
 
     private fun checkLoginAndClose(pageUrl: String?) {
         if (loginHandled || screenMode != VkAuthScreenMode.LOGIN) return
-        val sid = VkAuthWebViewManager.vkRemixSid()
+        val sid = VkAuthWebViewManager.vkRemixSid(authCookies)
         if (sid.length < 8) return
 
         val url = pageUrl.orEmpty().lowercase()
         if (isOnVkLoginFlow(url)) return
 
         loginHandled = true
+        authCookies.flush()
         VkAuthWebViewManager.logAuth("Вход VK выполнен", verbose = true)
         VkAuthWebViewManager.notifyLoginSuccess()
         finish()

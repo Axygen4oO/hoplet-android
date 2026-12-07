@@ -9,9 +9,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Production builds should place google-services.json in app/. Keeping this
-// conditional allows OSS/debug builds and unit tests to run without secrets.
-if (file("google-services.json").exists()) {
+val useTestPackage = providers.gradleProperty("hoplet.testPackage").orNull == "true"
+
+// The Firebase configuration belongs to the standard application ID.
+if (!useTestPackage && file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
 }
 
@@ -19,6 +20,13 @@ val isWindows = System.getProperty("os.name").startsWith("Windows", ignoreCase =
 val isBundleBuild = gradle.startParameter.taskNames.any {
     it.substringAfterLast(':').startsWith("bundle", ignoreCase = true)
 }
+val localProperties = Properties().apply {
+    val propertiesFile = rootProject.file("local.properties")
+    if (propertiesFile.isFile) {
+        propertiesFile.inputStream().use { load(it) }
+    }
+}
+val goExecutable = localProperties.getProperty("go.executable")?.takeIf { it.isNotBlank() } ?: "go"
 
 android {
     namespace = "com.wdtt.client"   
@@ -28,10 +36,11 @@ android {
         applicationId = "net.qwdtt.client"
         minSdk = 28
         targetSdk = 35
-        versionCode = 48
-        versionName = "1.5.1"
+        versionCode = 49
+        versionName = "1.5.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders["launcherShortcuts"] = "@xml/shortcuts"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -50,12 +59,6 @@ android {
             include("arm64-v8a", "armeabi-v7a", "x86_64")
             isUniversalApk = true
         }
-    }
-
-    val localProperties = Properties()
-    val localPropertiesFile = rootProject.file("local.properties")
-    if (localPropertiesFile.exists()) {
-        localProperties.load(localPropertiesFile.inputStream())
     }
 
     signingConfigs {
@@ -92,6 +95,13 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            if (useTestPackage) {
+                applicationIdSuffix = ".turntest"
+                resValue("string", "app_name", "Hoplet Test")
+                manifestPlaceholders["launcherShortcuts"] = "@xml/shortcuts_test"
+            }
+        }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -125,6 +135,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        if (useTestPackage) resValues = true
     }
 
     lint {
@@ -156,7 +167,9 @@ tasks.register<Exec>("buildNativeLibs") {
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            rootDir.resolve("scripts/build-native-libs.ps1").absolutePath
+            rootDir.resolve("scripts/build-native-libs.ps1").absolutePath,
+            "-GoExecutable",
+            goExecutable
         )
     } else {
         commandLine("bash", rootDir.resolve("scripts/build-native-libs.sh").absolutePath)
@@ -179,7 +192,7 @@ tasks.register<Exec>("buildServerAsset") {
     }
 
     commandLine(
-        "go",
+        goExecutable,
         "build",
         "-trimpath",
         "-buildvcs=false",

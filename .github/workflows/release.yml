@@ -1,23 +1,29 @@
 name: Hoplet release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag/release to build and upload
+        description: Existing stable tag to build and publish
         required: true
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: hoplet-production-release
+  cancel-in-progress: false
+
 jobs:
   build-release:
     runs-on: ubuntu-latest
     env:
-      TAG_NAME: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      OTA_PACKAGE_NAME: net.qwdtt.client
+      OTA_CERTIFICATE_SHA256: 3d273c91326499c298c1b655e96640d7056ed96de2489a094fc6ab638287f27c
       KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -26,7 +32,22 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Validate release tag and publication state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if release="$(gh release view "$TAG_NAME" --json isDraft,isPrerelease)"; then
+            jq -e '.isDraft and (.isPrerelease | not)' <<<"$release" >/dev/null || {
+              echo "Release $TAG_NAME must be a stable draft. For an already published release, use a new tag and versionCode."
+              exit 1
+            }
+          fi
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -133,10 +154,10 @@ jobs:
           ls -la "$ANDROID_SDK_ROOT/platforms" || true
           ls -la "$ANDROID_SDK_ROOT/ndk" || true
 
-      - name: Build signed APK and AAB
+      - name: Build signed APK
         run: |
           chmod +x gradlew scripts/build-go-lib.sh scripts/build-native-libs.sh
-          ./gradlew --no-daemon :app:assembleRelease :app:bundleRelease
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
 
       - name: Prepare stable release assets and manifest
         shell: bash
@@ -194,54 +215,51 @@ jobs:
           echo 'armeabi-v7a: PASS'
           echo 'x86_64: PASS'
 
-          aab_source="$(find app/build/outputs/bundle -type f -name '*release.aab' -print -quit)"
-          test -n "$aab_source" && test -s "$aab_source"
           cp "$apk_source" dist/app-release.apk
-          cp "$aab_source" dist/app-release.aab
-          if find app/build/outputs -type f -name 'mapping.txt' -print -quit | grep -q .; then
-            cp "$(find app/build/outputs -type f -name 'mapping.txt' -print -quit)" dist/mapping.txt
+          mapping_source="$(find app/build/outputs -type f -name 'mapping.txt' -print -quit)"
+          if [[ -n "$mapping_source" ]]; then
+            cp "$mapping_source" dist/mapping.txt
           fi
 
           test -f dist/app-release.apk
           test -s dist/app-release.apk
           echo '=== FINAL APK ==='
           echo 'dist/app-release.apk'
-          unzip -l dist/app-release.apk | grep -qE 'lib/arm64-v8a/'
-          unzip -l dist/app-release.apk | grep -qE 'lib/armeabi-v7a/'
-          unzip -l dist/app-release.apk | grep -qE 'lib/x86_64/'
 
-          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -n1)"
-          if [[ -n "$apksigner" && -x "$apksigner" ]]; then
-            "$apksigner" verify --verbose dist/app-release.apk
-            echo '=== APK SIGNATURE ==='
-            echo 'PASS (apksigner verify)'
-          else
-            echo '=== APK SIGNATURE ==='
-            echo 'SKIP (apksigner is not available)'
-          fi
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          signature="$("$apksigner" verify --verbose --print-certs dist/app-release.apk)"
+          signer="$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' <<<"$signature")"
+          client_pin="$(sed -nE 's/^internal const val PRODUCTION_CERTIFICATE_SHA256 = "([[:xdigit:]]+)"$/\1/p' app/src/main/java/com/wdtt/client/AppUpdate.kt)"
+          [[ "${client_pin,,}" == "$OTA_CERTIFICATE_SHA256" ]]
+          [[ "${signer,,}" == "$OTA_CERTIFICATE_SHA256" ]] || {
+            echo 'APK signer does not match the production OTA certificate'
+            exit 1
+          }
 
           # Read versions from the signed APK, not from duplicated workflow strings.
           aapt="$(find "$ANDROID_HOME/build-tools" -type f -name aapt -print | sort -V | tail -n1)"
           test -x "$aapt"
           badging="$($aapt dump badging dist/app-release.apk)"
-          version_name="$(printf '%s\n' "$badging" | sed -nE "s/.*versionName='([^']+)'.*/\1/p" | head -n1)"
-          version_code="$(printf '%s\n' "$badging" | sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p" | head -n1)"
-          test -n "$version_name" && test -n "$version_code"
+          package_name="$(sed -nE "s/^package: name='([^']+)'.*/\1/p" <<<"$badging")"
+          version_name="$(sed -nE "s/^package: .*versionName='([^']+)'.*/\1/p" <<<"$badging")"
+          version_code="$(sed -nE "s/^package: .*versionCode='([0-9]+)'.*/\1/p" <<<"$badging")"
+          [[ "$package_name" == "$OTA_PACKAGE_NAME" ]]
+          [[ "$version_name" == "${TAG_NAME#v}" ]]
+          [[ "$version_code" =~ ^[1-9][0-9]*$ ]]
           apk_sha="$(sha256sum dist/app-release.apk | awk '{print $1}')"
           apk_size="$(stat -c '%s' dist/app-release.apk)"
-          aab_sha="$(sha256sum dist/app-release.aab | awk '{print $1}')"
           jq -n \
             --arg versionName "$version_name" \
             --argjson versionCode "$version_code" \
-            --arg packageName "net.qwdtt.client" \
+            --arg packageName "$package_name" \
+            --arg tag "$TAG_NAME" \
             --arg apk "app-release.apk" \
             --arg sha256 "$apk_sha" \
-            --arg publishedAt "${{ github.event.release.published_at || '' }}" \
             --argjson size "$apk_size" \
-            '{versionName:$versionName,versionCode:$versionCode,packageName:$packageName,apk:$apk,sha256:$sha256,mandatory:false,publishedAt:$publishedAt,size:$size}' \
+            '{tag:$tag,versionName:$versionName,versionCode:$versionCode,packageName:$packageName,apk:$apk,sha256:$sha256,mandatory:false,size:$size}' \
             > dist/update.json
           {
-            (cd dist && sha256sum app-release.apk app-release.aab)
+            (cd dist && sha256sum app-release.apk)
             if [[ -f dist/mapping.txt ]]; then
               (cd dist && sha256sum mapping.txt)
             fi
@@ -250,13 +268,56 @@ jobs:
           echo "$apk_sha"
           cat dist/update.json
 
-      - name: Upload assets to GitHub Release
+      - name: Verify versionCode, upload to draft and publish
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --title "$TAG_NAME" --generate-notes
-          assets=(dist/app-release.apk dist/app-release.aab dist/update.json dist/checksums.txt)
+          version_code="$(jq -er '.versionCode' dist/update.json)"
+          previous_tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
+            .[] | select(.draft == false and .prerelease == false)
+            | select(any(.assets[]; .name == "update.json" and .state == "uploaded"))
+            | .tag_name')"
+          while IFS= read -r previous_tag; do
+            [[ -n "$previous_tag" ]] || continue
+            previous_manifest="$(gh release download --pattern update.json --output - -- "$previous_tag")"
+            previous_code="$(jq -er '.versionCode | select(type == "number" and . > 0 and . == floor)' <<<"$previous_manifest")"
+            ((version_code > previous_code)) || {
+              echo "versionCode $version_code must exceed $previous_code from $previous_tag"
+              exit 1
+            }
+          done <<<"$previous_tags"
+
+          if ! gh release view "$TAG_NAME" >/dev/null; then
+            gh release create "$TAG_NAME" --verify-tag --draft --title "$TAG_NAME" --generate-notes
+          fi
+          draft="$(gh release view "$TAG_NAME" --json isDraft,isPrerelease,assets)"
+          jq -e '.isDraft and (.isPrerelease | not)' <<<"$draft" >/dev/null
+          assets=(dist/app-release.apk dist/update.json dist/checksums.txt)
           if [ -f dist/mapping.txt ]; then assets+=(dist/mapping.txt); fi
-          gh release upload "$TAG_NAME" "${assets[@]}" --clobber
+          for asset in "${assets[@]}"; do
+            filename="${asset##*/}"
+            if jq -e --arg filename "$filename" 'any(.assets[]; .name == $filename)' <<<"$draft" >/dev/null; then
+              gh release download "$TAG_NAME" --pattern "$filename" --output - | cmp "$asset" - || {
+                echo "Draft $TAG_NAME contains a different $filename"
+                exit 1
+              }
+            else
+              gh release upload "$TAG_NAME" "$asset"
+            fi
+          done
+          draft="$(gh release view "$TAG_NAME" --json isDraft,isPrerelease,assets)"
+          jq -e '.isDraft and (.isPrerelease | not)' <<<"$draft" >/dev/null
+          jq -e 'all(.assets[]; .name | ascii_downcase | endswith(".aab") | not)' <<<"$draft" >/dev/null || {
+            echo "Draft $TAG_NAME contains an AAB. Remove that asset from the draft before publishing the APK release."
+            exit 1
+          }
+          for asset in "${assets[@]}"; do
+            filename="${asset##*/}"
+            size="$(stat -c '%s' "$asset")"
+            jq -e --arg filename "$filename" --argjson size "$size" '
+              any(.assets[]; .name == $filename and .size == $size and .state == "uploaded")
+            ' <<<"$draft" >/dev/null
+          done
+          gh release edit "$TAG_NAME" --draft=false --latest

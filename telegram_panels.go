@@ -8,36 +8,36 @@ func showMainPanel(
 ) {
 	keyboard := [][]map[string]interface{}{
 		{{
-			"text":          "📢 Отправить push всем",
-			"callback_data": "push_new",
-		}},
-		{{
-			"text":          "👤 Push пользователю",
-			"callback_data": "push_user",
-		}},
-		{{
-			"text":          "👥 Подписки",
-			"callback_data": "panel_subs",
+			"text":          "👥 Пользователи",
+			"callback_data": "panel_users",
 		}},
 		{{
 			"text":          "📱 Устройства",
 			"callback_data": "panel_devices",
 		}},
 		{{
-			"text":          "📊 Статистика",
-			"callback_data": "panel_stats",
+			"text":          "💳 Подписки",
+			"callback_data": "panel_subs",
 		}},
 		{{
-			"text":          "⚙️ Сервер",
-			"callback_data": "panel_server",
+			"text":          "📢 Push",
+			"callback_data": "panel_push",
 		}},
 		{{
 			"text":          "🔔 Уведомления",
 			"callback_data": notificationPanelCallback,
 		}},
 		{{
-			"text":          "📱 Push-устройства",
-			"callback_data": "push_devices",
+			"text":          "📊 Статистика",
+			"callback_data": "panel_stats",
+		}},
+		{{
+			"text":          "⚙️ Настройки",
+			"callback_data": "panel_server",
+		}},
+		{{
+			"text":          "🛠 Система",
+			"callback_data": "panel_system",
 		}},
 	}
 
@@ -46,7 +46,7 @@ func showMainPanel(
 			token,
 			adminID,
 			messageID,
-			"📱 *WDTT Manager*\n\nВыберите раздел:",
+			"🏠 *Панель Hoplet*\n\nВыберите раздел:",
 			map[string]interface{}{
 				"inline_keyboard": keyboard,
 			},
@@ -55,7 +55,7 @@ func showMainPanel(
 		sendTelegram(
 			token,
 			adminID,
-			"📱 *WDTT Manager*\n\nВыберите раздел:",
+			"🏠 *Панель Hoplet*\n\nВыберите раздел:",
 			map[string]interface{}{
 				"inline_keyboard": keyboard,
 			},
@@ -93,7 +93,7 @@ func showSubscriptionsPanel(
 			token,
 			adminID,
 			messageID,
-			"👥 *Управление подписками*",
+			"💳 *Управление подписками*",
 			map[string]interface{}{
 				"inline_keyboard": keyboard,
 			},
@@ -102,7 +102,7 @@ func showSubscriptionsPanel(
 		sendTelegram(
 			token,
 			adminID,
-			"👥 *Управление подписками*",
+			"💳 *Управление подписками*",
 			map[string]interface{}{
 				"inline_keyboard": keyboard,
 			},

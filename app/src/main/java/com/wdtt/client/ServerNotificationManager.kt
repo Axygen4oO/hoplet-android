@@ -194,7 +194,7 @@ object ServerNotificationManager {
     private suspend fun fetchNotifications(endpoint: String, path: String, credential: String): FetchResult = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
-            connection = URL("http://$endpoint$path").openConnection() as HttpURLConnection
+            connection = ControlApi.open(endpoint, path)
             connection.requestMethod = "GET"
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = READ_TIMEOUT_MS

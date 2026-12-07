@@ -89,7 +89,7 @@ import com.wdtt.client.UPDATE_DIALOG_ACTION_UPDATE
 import com.wdtt.client.WDTTColors
 import com.wdtt.client.isNewerRelease
 import com.wdtt.client.isNewerVersion
-import com.wdtt.client.performAppUpdateCheck
+import com.wdtt.client.checkAppUpdate
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
@@ -284,14 +284,9 @@ fun InfoTab() {
                     if (isCheckingUpdates) return@WideActionTile
                     isCheckingUpdates = true
                     scope.launch {
-                        val outcome = performAppUpdateCheck(currentVersion, false)
+                        val outcome = requireNotNull(checkAppUpdate(settingsStore))
                         val checkedAt = outcome.checkedAt
                         val release = outcome.release
-                        settingsStore.saveUpdateState(
-                            lastCheckAt = checkedAt,
-                            latestVersion = release?.versionTag ?: "",
-                            error = outcome.errorMessage
-                        )
                         isCheckingUpdates = false
 
                         if (release == null) {

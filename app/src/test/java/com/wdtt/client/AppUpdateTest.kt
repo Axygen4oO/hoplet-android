@@ -239,6 +239,29 @@ class AppUpdateTest {
         assertNull(resolveManifestApkUrl(release, "https://example.test/releases/latest"))
     }
 
+    @Test
+    fun persistedReleaseKeepsTheFieldsNeededForOfflineDisplayAndDownload() {
+        val release = downloadableRelease("v1.5.2", "Notes").copy(
+            versionName = "1.5.2",
+            versionCode = 49,
+            packageName = OTA_PACKAGE_NAME,
+            updateManifestUrl = "https://example.test/update.json",
+            expectedSha256 = "a".repeat(64),
+            downloadSizeBytes = 1234L,
+            publishedAt = "2026-12-07",
+        )
+
+        assertEquals(release, decodeCheckedRelease(encodeCheckedRelease(release)))
+        assertNull(decodeCheckedRelease(encodeCheckedRelease(release.copy(expectedSha256 = null))))
+    }
+
+    @Test
+    fun automaticChecksUseLastSuccessAndRecoverSoonerAfterAnError() {
+        val interval = 24 * 60 * 60 * 1000L
+        assertEquals(1_000L + interval, nextUpdateCheckAt(1_000L, 1_000L, interval))
+        assertEquals(2_000L + UPDATE_CHECK_RETRY_MS, nextUpdateCheckAt(2_000L, 1_000L, interval))
+    }
+
     private fun downloadableRelease(versionTag: String, notes: String): AppReleaseInfo =
         AppReleaseInfo(
             versionTag = versionTag,

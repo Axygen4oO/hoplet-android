@@ -24,6 +24,20 @@ func handleTelegramInput(
 	if handleAdminBulkExtendInput(token, adminID, cmd) {
 		return true
 	}
+	if handleAdminDeviceLimitInput(token, adminID, cmd) {
+		return true
+	}
+
+	if tgState.WaitingUserSearch {
+		subscriptionID, ok := resolveAdminUserSearch(cmd)
+		if !ok {
+			sendTelegramPlain(token, adminID, "Подписка не найдена. Введите название, email, Telegram ID или идентификатор подписки.", map[string]interface{}{"inline_keyboard": [][]map[string]interface{}{telegramNavRow("panel_users")}})
+			return true
+		}
+		tgState.WaitingUserSearch = false
+		renderAdminUserCard(token, adminID, 0, false, subscriptionID)
+		return true
+	}
 
 	if tgState.WaitingUserExtendDays {
 		days, err := strconv.Atoi(strings.TrimSpace(cmd))
@@ -81,8 +95,6 @@ func handleTelegramInput(
 	}
 
 	if tgState.WaitingForLabel {
-		tgState.WaitingForLabel = false
-
 		tgState.TempLabel = strings.TrimSpace(cmd)
 
 		if tgState.TempLabel == "" {
@@ -94,6 +106,7 @@ func handleTelegramInput(
 			)
 			return true
 		}
+		tgState.WaitingForLabel = false
 
 		tgState.WaitingForDevices = true
 		sendTelegram(
@@ -107,8 +120,6 @@ func handleTelegramInput(
 	}
 
 	if tgState.WaitingForDevices {
-		tgState.WaitingForDevices = false
-
 		maxDevs, err := strconv.Atoi(strings.TrimSpace(cmd))
 		if err != nil || maxDevs < 1 {
 			sendTelegram(
@@ -119,6 +130,7 @@ func handleTelegramInput(
 			)
 			return true
 		}
+		tgState.WaitingForDevices = false
 
 		tgState.TempMaxDevs = maxDevs
 		tgState.WaitingForPlan = true
@@ -172,17 +184,20 @@ func handleTelegramInput(
 		p2 := strings.TrimSpace(parts[1])
 		p3 := strings.TrimSpace(parts[2])
 
-		if _, err := strconv.Atoi(p1); err != nil {
+		port1, err1 := strconv.Atoi(p1)
+		if err1 != nil || port1 < 1 || port1 > 65535 {
 			sendTelegram(token, adminID, "❌ Неверный первый порт.", nil)
 			return true
 		}
 
-		if _, err := strconv.Atoi(p2); err != nil {
+		port2, err2 := strconv.Atoi(p2)
+		if err2 != nil || port2 < 1 || port2 > 65535 {
 			sendTelegram(token, adminID, "❌ Неверный второй порт.", nil)
 			return true
 		}
 
-		if _, err := strconv.Atoi(p3); err != nil {
+		port3, err3 := strconv.Atoi(p3)
+		if err3 != nil || port3 < 1 || port3 > 65535 {
 			sendTelegram(token, adminID, "❌ Неверный третий порт.", nil)
 			return true
 		}
@@ -193,16 +208,6 @@ func handleTelegramInput(
 		}
 
 		tgState.WaitingForPorts = false
-
-		if len(db.VKHashes) == 0 {
-			sendTelegram(
-				token,
-				adminID,
-				"❌ На сервере не настроены VK Hash.",
-				nil,
-			)
-			return true
-		}
 
 		pass, err := createSubscription(
 			tgState.TempLabel,

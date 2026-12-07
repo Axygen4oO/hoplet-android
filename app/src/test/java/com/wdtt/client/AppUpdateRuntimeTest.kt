@@ -32,6 +32,7 @@ class AppUpdateRuntimeTest {
             lastVerifiedSha256 = "def",
             statusMessage = "Waiting for network",
             rangeSupported = true,
+            partialEtag = "\"part-v1\"",
             autoResumeOnNetwork = true,
         )
 
@@ -48,6 +49,7 @@ class AppUpdateRuntimeTest {
         assertEquals(AppUpdatePhase.IDLE, decoded.phase)
         assertTrue(decoded.versionTag.isBlank())
         assertFalse(decoded.autoResumeOnNetwork)
+        assertTrue(decoded.partialEtag.isBlank())
     }
 
     @Test

@@ -17,7 +17,6 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
@@ -63,35 +62,46 @@ val HopletTypography = Typography(
 
 val WDTTTypography = HopletTypography
 
+internal val HopletNight = Color(0xFF060D1A)
+internal val HopletBlue = Color(0xFF3273F5)
+internal val HopletCyan = Color(0xFF4DE5E7)
+
 private val HopletMaterialColors = darkColorScheme(
-    primary = Color(0xFF29C39A),
-    onPrimary = Color(0xFF04110D),
-    primaryContainer = Color(0xFF11352D),
-    onPrimaryContainer = Color(0xFFC3F4E5),
-    secondary = Color(0xFF5CC8FF),
-    onSecondary = Color(0xFF03111A),
-    secondaryContainer = Color(0xFF123244),
-    onSecondaryContainer = Color(0xFFC9EEFF),
-    tertiary = Color(0xFF97D8C3),
-    onTertiary = Color(0xFF07110D),
-    tertiaryContainer = Color(0xFF17362E),
-    onTertiaryContainer = Color(0xFFD2F5EA),
-    background = Color(0xFF050608),
-    onBackground = Color(0xFFF4FBF8),
-    surface = Color(0xFF0B1413),
-    onSurface = Color(0xFFE7F3EF),
-    surfaceVariant = Color(0xFF111D1B),
-    onSurfaceVariant = Color(0xFF9EB2AC),
-    outline = Color(0xFF29403A),
-    outlineVariant = Color(0xFF182825),
+    primary = HopletCyan,
+    onPrimary = Color(0xFF002023),
+    primaryContainer = Color(0xFF0A353F),
+    onPrimaryContainer = Color(0xFFB6F8FA),
+    secondary = Color(0xFF82B4FF),
+    onSecondary = Color(0xFF082043),
+    secondaryContainer = Color(0xFF102D55),
+    onSecondaryContainer = Color(0xFFD8E8FF),
+    tertiary = Color(0xFFA6DFFF),
+    onTertiary = Color(0xFF021D31),
+    tertiaryContainer = Color(0xFF173652),
+    onTertiaryContainer = Color(0xFFDDF2FF),
+    background = HopletNight,
+    onBackground = Color(0xFFF4F8FF),
+    surface = Color(0xFF0D182A),
+    onSurface = Color(0xFFEAF2FF),
+    surfaceVariant = Color(0xFF182940),
+    onSurfaceVariant = Color(0xFFADBED5),
+    outline = Color(0xFF567291),
+    outlineVariant = Color(0xFF2B4767),
     error = Color(0xFFFF6B6B),
     onError = Color(0xFF240606),
     errorContainer = Color(0xFF4D1717),
     onErrorContainer = Color(0xFFFFD9D9),
-    inverseSurface = Color(0xFFE7F3EF),
-    inverseOnSurface = Color(0xFF0D1614),
-    inversePrimary = Color(0xFF0F3F34),
-    surfaceTint = Color(0xFF29C39A),
+    inverseSurface = Color(0xFFEAF2FF),
+    inverseOnSurface = Color(0xFF101B2C),
+    inversePrimary = Color(0xFF006064),
+    surfaceTint = HopletCyan,
+    surfaceDim = HopletNight,
+    surfaceBright = Color(0xFF223752),
+    surfaceContainerLowest = Color(0xFF081220),
+    surfaceContainerLow = Color(0xFF0C1728),
+    surfaceContainer = Color(0xFF101E32),
+    surfaceContainerHigh = Color(0xFF162841),
+    surfaceContainerHighest = Color(0xFF1B304B),
 )
 
 @Immutable
@@ -167,27 +177,27 @@ val HopletShapes = Shapes(
 )
 
 private val HopletColors = HopletSemanticColors(
-    card = Color(0xFF101A18),
-    cardMuted = Color(0xFF0C1413),
-    cardElevated = Color(0xFF14211F),
-    border = Color(0x1FFFFFFF),
-    borderStrong = Color(0x3329C39A),
-    textPrimary = Color(0xFFF4FBF8),
-    textSecondary = Color(0xFFC8D7D2),
-    textMuted = Color(0xFF8DA19A),
-    accent = Color(0xFF29C39A),
-    accentSoft = Color(0x1F29C39A),
-    info = Color(0xFF5CC8FF),
-    infoSoft = Color(0x1F5CC8FF),
+    card = Color(0xFF0E1C30),
+    cardMuted = Color(0xFF0C1728),
+    cardElevated = Color(0xFF142640),
+    border = Color(0x335987BB),
+    borderStrong = Color(0x554DE5E7),
+    textPrimary = Color(0xFFF4F8FF),
+    textSecondary = Color(0xFFCCDAED),
+    textMuted = Color(0xFF96ACC9),
+    accent = HopletCyan,
+    accentSoft = Color(0x224DE5E7),
+    info = Color(0xFF82B4FF),
+    infoSoft = Color(0x2282B4FF),
     success = Color(0xFF39D98A),
     successSoft = Color(0x1F39D98A),
     warning = Color(0xFFFFB85C),
     warningSoft = Color(0x26FFB85C),
     danger = Color(0xFFFF6B6B),
     dangerSoft = Color(0x26FF6B6B),
-    terminalBackground = Color(0xFF07100F),
-    terminalText = Color(0xFFE2F1EC),
-    overlay = Color(0xBF030807),
+    terminalBackground = Color(0xFF070F1D),
+    terminalText = Color(0xFFDFECFF),
+    overlay = Color(0xBF020711),
 )
 
 private val LocalHopletColors = staticCompositionLocalOf { HopletColors }
@@ -278,8 +288,8 @@ object WDTTColors {
     val terminalRed = HopletColors.danger
     val terminalYellow = HopletColors.warning
     val terminalCounter = HopletColors.info
-    val github = Color(0xFF0E1715)
-    val githubDark = Color(0xFF172321)
+    val github = Color(0xFF101D30)
+    val githubDark = Color(0xFF1B2C43)
     val donate = HopletColors.accent
 }
 

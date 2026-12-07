@@ -220,7 +220,6 @@ fun ExceptionsTab() {
                     hasUserChangedSelection = false
                     scope.launch {
                         settingsStore.saveExceptionsMode(false)
-                        delay(300)
                         TunnelManager.reloadWireGuard()
                     }
                 }
@@ -230,7 +229,6 @@ fun ExceptionsTab() {
                     hasUserChangedSelection = false
                     scope.launch {
                         settingsStore.saveExceptionsMode(true)
-                        delay(300)
                         TunnelManager.reloadWireGuard()
                     }
                 }

@@ -1,4 +1,4 @@
-param()
+param([string]$GoExecutable = 'go')
 
 $ErrorActionPreference = 'Stop'
 
@@ -7,7 +7,7 @@ $goDir = $rootDir
 $apiLevel = if ($env:ANDROID_NATIVE_API_LEVEL) { $env:ANDROID_NATIVE_API_LEVEL } else { '21' }
 
 function Get-GoVersion {
-    $raw = & go version
+    $raw = & $GoExecutable version
     if ($LASTEXITCODE -ne 0) {
         throw "go version failed"
     }
@@ -122,11 +122,11 @@ function Build-Abi {
         $env:CGO_ENABLED = '1'
         $env:CC = $cc
 
+        $buildFlags = @('-trimpath', '-buildvcs=false')
         if ($UseCheckLinkname) {
-            & go build -trimpath -ldflags=-checklinkname=0 -o (Join-Path $outDir 'libclient.so') .\go_client
-        } else {
-            & go build -trimpath -o (Join-Path $outDir 'libclient.so') .\go_client
+            $buildFlags += '-ldflags=-checklinkname=0'
         }
+        & $GoExecutable build @buildFlags -o (Join-Path $outDir 'libclient.so') .\go_client
 
         if ($LASTEXITCODE -ne 0) {
             throw "go build failed for $Abi"

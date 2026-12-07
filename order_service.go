@@ -154,7 +154,7 @@ func calculateOrderQuoteLocked(user *UserAccount, req CreateOrderRequest, clampU
 	req.Plan = normalizeOrderPlan(req.Plan)
 
 	currentDevices := currentOrderDeviceLimitLocked(user)
-	if req.Devices < 1 || req.Devices > 10 {
+	if validateSubscriptionDeviceLimit(req.Devices) != nil {
 		return nil, newOrderServiceError(400, "invalid devices")
 	}
 

@@ -36,6 +36,7 @@ fun subscriptionDisplayState(
     if (isMainPassword) return SubscriptionDisplayState.MISSING
 
     return when {
+        status.equals("missing", ignoreCase = true) -> SubscriptionDisplayState.MISSING
         status.equals("blocked", ignoreCase = true) -> SubscriptionDisplayState.BLOCKED
         status.equals("expired", ignoreCase = true) -> SubscriptionDisplayState.EXPIRED
         expiresAtSeconds > 0L && expiresAtSeconds <= nowSeconds -> SubscriptionDisplayState.EXPIRED

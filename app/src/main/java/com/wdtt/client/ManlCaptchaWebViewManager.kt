@@ -1,69 +1,79 @@
 package com.wdtt.client
 
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
-import android.util.Log
 import android.view.ViewGroup
 import android.webkit.*
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.core.app.NotificationCompat
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.saveable.rememberSaveable
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
+import androidx.compose.runtime.key
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.random.Random
 
 object ManlCaptchaWebViewManager {
-    private const val TAG = "ManlCaptchaWV"
-    private const val CAPTCHA_TIMEOUT_MS = 60_000L
+    // У Go-клиента есть 60 секунд на ручную проверку и доставку ответа.
+    private const val CAPTCHA_TIMEOUT_MS = 55_000L
+    private const val NOTIFICATION_ID = 9001
+    private const val CHANNEL_ID = "captcha_channel"
+    internal const val EXTRA_REQUEST_ID = "captchaRequestId"
 
-    val captchaMutex = Mutex()
-    val pendingResult = AtomicReference<CompletableDeferred<Result<String>>?>(null)
-    var activeActivity: ManlCaptchaActivity? = null
-    var pendingIntentToStart: Intent? = null
-    var isCaptchaPending = false
+    internal class Challenge(val id: String, val redirectUri: String, val process: Process) {
+        val screen = ManualCaptchaSession()
+        var openedAutomatically = false
+    }
+
+    private val captchaMutex = Mutex()
+    private val pending = AtomicReference<Challenge?>(null)
+    private var activeActivity: ManlCaptchaActivity? = null
+    val isCaptchaPending: Boolean get() = currentChallenge() != null
 
     fun checkAndShowPendingCaptcha(context: Context) {
-        val intent = pendingIntentToStart
-        if (intent != null && activeActivity == null) {
-            context.startActivity(intent)
+        val challenge = currentChallenge() ?: return
+        if (challenge.openedAutomatically || activeActivity != null) return
+        challenge.openedAutomatically = true
+        try {
+            context.startActivity(openIntent(context, challenge.id))
+        } catch (_: IllegalStateException) {
+            challenge.openedAutomatically = false
+            showCaptchaNotification(context, challenge.id)
         }
     }
 
-    fun cancelCaptcha() {
-        pendingResult.get()?.completeExceptionally(kotlin.coroutines.cancellation.CancellationException("Cancelled by system"))
+    fun cancelCaptcha(process: Process) {
+        currentChallenge()?.takeIf { it.process === process }?.screen?.end(ManualCaptchaEnd.INTERRUPTED)
     }
 
-    private const val NOTIFICATION_ID = 9001
-    private const val CHANNEL_ID = "captcha_channel"
+    private fun currentChallenge() = pending.get()?.takeIf { it.screen.isPending }
 
-    private fun showCaptchaNotification(context: Context, redirectUri: String) {
-        if (MainActivity.isForeground) return // Если юзер уже в приложении — не спамим пушом
+    private fun openIntent(context: Context, id: String) = Intent(context, ManlCaptchaActivity::class.java).apply {
+        data = Uri.fromParts("hoplet-captcha", id, null)
+        putExtra(EXTRA_REQUEST_ID, id)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+    }
+
+    private fun showCaptchaNotification(context: Context, id: String) {
         if (!NotificationHelper.areNotificationsEnabled(context)) return
 
         NotificationHelper.ensureAuxChannel(
@@ -75,16 +85,14 @@ object ManlCaptchaWebViewManager {
         
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-        val openIntent = Intent(context, ManlCaptchaActivity::class.java).apply {
-            putExtra("redirectUri", redirectUri)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
-        }
-
         val openPendingIntent = PendingIntent.getActivity(
-            context, 0, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            context, 0, openIntent(context, id), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val cancelIntent = Intent(context, CaptchaCancelReceiver::class.java)
+        val cancelIntent = Intent(context, CaptchaCancelReceiver::class.java).apply {
+            data = Uri.fromParts("hoplet-captcha", id, null)
+            putExtra(EXTRA_REQUEST_ID, id)
+        }
         val cancelPendingIntent = PendingIntent.getBroadcast(
             context, 1, cancelIntent, PendingIntent.FLAG_IMMUTABLE
         )
@@ -107,55 +115,68 @@ object ManlCaptchaWebViewManager {
         notificationManager.cancel(NOTIFICATION_ID)
     }
 
-    suspend fun solveCaptchaAsync(context: Context, redirectUri: String, sessionToken: String): String {
-        return captchaMutex.withLock {
-            VkWebViewCookies.clearCaptchaCookies()
-            isCaptchaPending = true
-            val deferred = CompletableDeferred<Result<String>>()
-            // Если предыдущий вызов завис, отменяем его
-            pendingResult.getAndSet(deferred)?.cancel()
-
-            showCaptchaNotification(context, redirectUri)
-
-            val intent = Intent(context, ManlCaptchaActivity::class.java).apply {
-                putExtra("redirectUri", redirectUri)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+    internal suspend fun solveCaptcha(context: Context, redirectUri: String, process: Process): ManualCaptchaResult {
+        if (!captchaMutex.tryLock()) return ManualCaptchaResult.Failure(ManualCaptchaEnd.BUSY)
+        val challenge = Challenge(UUID.randomUUID().toString(), redirectUri, process)
+        return try {
+            val result = withTimeoutOrNull(CAPTCHA_TIMEOUT_MS) {
+                withContext(Dispatchers.Main.immediate) {
+                    pending.set(challenge)
+                    when {
+                        !process.isAlive -> challenge.screen.end(ManualCaptchaEnd.INTERRUPTED)
+                        MainActivity.isForeground -> checkAndShowPendingCaptcha(context)
+                        else -> showCaptchaNotification(context, challenge.id)
+                    }
+                }
+                challenge.screen.awaitResult()
             }
-            pendingIntentToStart = intent
-
-            if (MainActivity.isForeground) {
-                // Запускаем окно только если интерфейс приложения активен (иначе Android блокирует старт)
-                context.startActivity(intent)
+            result ?: run {
+                challenge.screen.end(ManualCaptchaEnd.TIMED_OUT)
+                challenge.screen.awaitResult()
             }
-
+        } finally {
             try {
-                withTimeout(CAPTCHA_TIMEOUT_MS) {
-                    deferred.await().getOrThrow()
+                challenge.screen.end(ManualCaptchaEnd.INTERRUPTED)
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (pending.compareAndSet(challenge, null)) {
+                        clearCaptchaNotification(context)
+                        activeActivity?.finish()
+                        activeActivity = null
+                    }
                 }
             } finally {
-                isCaptchaPending = false
-                pendingResult.set(null)
-                pendingIntentToStart = null
-                clearCaptchaNotification(context)
-                try {
-                    activeActivity?.finish()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error finishing activity: ${e.message}")
-                }
-                activeActivity = null
+                captchaMutex.unlock()
             }
         }
     }
 
-    fun notifyResult(result: Result<String>) {
-        val deferred = pendingResult.getAndSet(null) ?: return
-        if (!deferred.isCompleted) {
-            deferred.complete(result)
+    internal fun attachActivity(activity: ManlCaptchaActivity, id: String): Challenge? {
+        val challenge = currentChallenge()?.takeIf { it.id == id } ?: return null
+        if (activeActivity != null || !challenge.screen.open()) return null
+        challenge.openedAutomatically = true
+        activeActivity = activity
+        clearCaptchaNotification(activity)
+        return challenge
+    }
+
+    internal fun detachActivity(activity: ManlCaptchaActivity, id: String) {
+        if (activeActivity !== activity) return
+        activeActivity = null
+        val challenge = currentChallenge()?.takeIf { it.id == id } ?: return
+        when {
+            activity.isChangingConfigurations -> challenge.screen.windowRecreated()
+            activity.isFinishing -> challenge.screen.end(ManualCaptchaEnd.USER_CANCELLED)
+            else -> challenge.screen.end(ManualCaptchaEnd.INTERRUPTED)
         }
+    }
+
+    internal fun cancelFromUi(id: String) {
+        currentChallenge()?.takeIf { it.id == id }?.screen?.end(ManualCaptchaEnd.USER_CANCELLED)
     }
 }
 
 class ManlCaptchaActivity : ComponentActivity() {
+    private var challengeId = ""
     private val interceptorJSCode = """
         (function() {
             if (window.__wdtt_interceptor_installed) return;
@@ -270,94 +291,51 @@ class ManlCaptchaActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ManlCaptchaWebViewManager.activeActivity = this
-        MainActivity.isForeground = true // Если появилось само окно капчи, мы тоже считаемся в фореграунде
-        val redirectUri = intent.getStringExtra("redirectUri") ?: return finish()
+        challengeId = intent.getStringExtra(ManlCaptchaWebViewManager.EXTRA_REQUEST_ID) ?: return finish()
+        val challenge = ManlCaptchaWebViewManager.attachActivity(this, challengeId) ?: return finish()
 
         setContent {
             WDTTTheme {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                val state by challenge.screen.state.collectAsStateWithLifecycle()
+                val cancel = { challenge.screen.end(ManualCaptchaEnd.USER_CANCELLED) }
+                BackHandler(onBack = cancel)
+
+                Column(Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(start = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        var isLoading by rememberSaveable { mutableStateOf(true) }
-                        
-                        Box {
-                            Surface(
-                                modifier = Modifier.fillMaxSize(),
-                                color = Color.Transparent,
-                                tonalElevation = 0.dp,
-                                shadowElevation = 0.dp
-                            ) {
-                                AndroidView(
-                                    modifier = Modifier.fillMaxSize(),
-                                    factory = { ctx ->
-                                        WebView(ctx).apply {
-                                            setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                                            layoutParams = ViewGroup.LayoutParams(
-                                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                                ViewGroup.LayoutParams.MATCH_PARENT
-                                            )
-                                settings.apply {
-                                    javaScriptEnabled = true
-                                    domStorageEnabled = true
-                                    databaseEnabled = true
-                                    mediaPlaybackRequiresUserGesture = false
-                                    loadWithOverviewMode = true
-                                    useWideViewPort = true
-                                    blockNetworkLoads = false
-                                    cacheMode = WebSettings.LOAD_DEFAULT // Включаем кэш для моментальной загрузки!
-                                    userAgentString = VkCaptchaWebViewUa.randomDesktop()
+                        Text("Проверка безопасности VK", modifier = Modifier.weight(1f))
+                        IconButton(onClick = cancel) {
+                            Icon(Icons.Default.Close, contentDescription = "Отменить подключение")
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                        when (state.stage) {
+                            ManualCaptchaStage.LOADING, ManualCaptchaStage.WAITING_FOR_USER -> {
+                                val attempt = state.attempt
+                                key(attempt) {
+                                    AndroidView(
+                                        factory = { context -> createCaptchaView(context, challenge, attempt) },
+                                        onRelease = ::releaseCaptchaView,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
                                 }
-
-                                addJavascriptInterface(object {
-                                    @JavascriptInterface
-                                    fun onSuccess(token: String) {
-                                        Log.d("ManlCaptchaWV", "Token received")
-                                        ManlCaptchaWebViewManager.notifyResult(Result.success(token))
-                                        finish()
-                                    }
-                                    @JavascriptInterface
-                                    fun onError(err: String) {
-                                        Log.e("ManlCaptchaWV", "Error: $err")
-                                        ManlCaptchaWebViewManager.notifyResult(Result.failure(Exception("VK Captcha error: ${'$'}err")))
-                                        finish()
-                                    }
-                                    @JavascriptInterface
-                                    fun onCancelAndStop() {
-                                        Log.d("ManlCaptchaWV", "User clicked VK Close. Stopping tunnel.")
-                                        TunnelManager.stop()
-                                        ManlCaptchaWebViewManager.notifyResult(Result.failure(Exception("Cancelled and stopped by user")))
-                                        finish()
-                                    }
-                                }, "WdttCaptcha")
-
-                                webViewClient = object : WebViewClient() {
-                                    override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                                        super.onPageStarted(view, url, favicon)
-                                        view?.evaluateJavascript(interceptorJSCode, null)
-                                    }
-                                    override fun onPageFinished(view: WebView?, url: String?) {
-                                        super.onPageFinished(view, url)
-                                        view?.evaluateJavascript(interceptorJSCode, null)
-                                        view?.evaluateJavascript(hideElementsJSCode, null)
-                                        isLoading = false
-                                    }
-                                }
-                                webChromeClient = WebChromeClient()
-                                loadUrl(redirectUri)
-                                }
-                            })
+                                if (state.stage == ManualCaptchaStage.LOADING) CircularProgressIndicator()
                             }
-                            
-                            // Индикатор загрузки, пока страница белая/прозрачная
-                            if (isLoading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.align(Alignment.Center).size(48.dp),
-                                    color = MaterialTheme.colorScheme.primary
+
+                            ManualCaptchaStage.LOAD_FAILED -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    if (state.loadError == ManualCaptchaLoadError.NETWORK) "Сеть недоступна. Проверьте подключение."
+                                    else "Страница проверки VK недоступна.",
                                 )
+                                val attempt = state.attempt
+                                TextButton(onClick = { challenge.screen.retry(attempt) }) {
+                                    Text("Загрузить снова")
+                                    }
                             }
+
+                            else -> Unit
                         }
                     }
                 }
@@ -365,23 +343,85 @@ class ManlCaptchaActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        MainActivity.isForeground = false
-        if (ManlCaptchaWebViewManager.activeActivity === this) {
-            ManlCaptchaWebViewManager.activeActivity = null
+    @Suppress("SetJavaScriptEnabled")
+    private fun createCaptchaView(
+        context: Context,
+        challenge: ManlCaptchaWebViewManager.Challenge,
+        attempt: Long,
+    ) = WebView(context).apply {
+        settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            blockNetworkLoads = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+            userAgentString = VkCaptchaWebViewUa.randomDesktop()
         }
-        // Мы НЕ отправляем ошибку здесь! 
-        // Если юзер смахнул окно (нажал назад), капча останется висеть в памяти (через пуш).
-        // Ошибка или Успех отправляются только по явным действиям (крестик, решение, или таймаут 5 мин).
+
+        addJavascriptInterface(object {
+            @JavascriptInterface
+            fun onSuccess(token: String) = challenge.screen.pageVerified(attempt, token)
+
+            @JavascriptInterface
+            @Suppress("UNUSED_PARAMETER")
+            fun onError(err: String) = challenge.screen.pageRejected(attempt)
+
+            @JavascriptInterface
+            fun onCancelAndStop() = challenge.screen.pageCancelled(attempt)
+        }, "WdttCaptcha")
+
+        webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                if (challenge.screen.pageStarted(attempt)) view?.evaluateJavascript(interceptorJSCode, null)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (view == null || view.url != url || !challenge.screen.pageReady(attempt)) return
+                view.evaluateJavascript(interceptorJSCode, null)
+                view.evaluateJavascript(hideElementsJSCode, null)
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (request?.isForMainFrame == true) {
+                    val reason = when (error?.errorCode) {
+                        ERROR_HOST_LOOKUP, ERROR_CONNECT, ERROR_IO, ERROR_TIMEOUT -> ManualCaptchaLoadError.NETWORK
+                        else -> ManualCaptchaLoadError.PAGE
+                    }
+                    challenge.screen.pageFailed(attempt, reason)
+                }
+            }
+
+            override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, response: WebResourceResponse?) {
+                val status = response?.statusCode ?: return
+                if (request?.isForMainFrame == true && (status == 404 || status == 410 || status in 500..599)) {
+                    challenge.screen.pageFailed(attempt, ManualCaptchaLoadError.PAGE)
+                }
+            }
+        }
+        webChromeClient = WebChromeClient()
+        loadUrl(challenge.redirectUri)
+    }
+
+    private fun releaseCaptchaView(view: WebView) {
+        view.removeJavascriptInterface("WdttCaptcha")
+        view.webViewClient = WebViewClient()
+        view.webChromeClient = null
+        view.stopLoading()
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.destroy()
+    }
+
+    override fun onDestroy() {
+        ManlCaptchaWebViewManager.detachActivity(this, challengeId)
+        super.onDestroy()
     }
 }
 
 class CaptchaCancelReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        TunnelManager.stop()
-        ManlCaptchaWebViewManager.activeActivity?.finish()
-        val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        notifMgr.cancel(9001) // NOTIFICATION_ID
+        intent.getStringExtra(ManlCaptchaWebViewManager.EXTRA_REQUEST_ID)?.let(ManlCaptchaWebViewManager::cancelFromUi)
     }
 }

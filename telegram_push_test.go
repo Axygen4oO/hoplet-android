@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -60,5 +61,23 @@ func TestPushUserDoubleConfirmPublishesOnceAndClearsState(t *testing.T) {
 				t.Fatal("repeated confirm callback published a second notification")
 			}
 		})
+	})
+}
+
+func TestPushDeviceListIsPaginated(t *testing.T) {
+	database := pushTestDatabase()
+	for i := 0; i < telegramListPageSize+2; i++ {
+		id := fmt.Sprintf("registration-%02d", i)
+		database.PushRegistrations[id] = &PushRegistration{ID: id, UserEmail: "user@example.com", Enabled: true, Preferences: PushPreferences{Enabled: true}}
+	}
+	withNotificationTestDB(t, database, func(_ string) {
+		rows := snapshotPushDeviceAdminRows()
+		if len(rows) != telegramListPageSize+2 {
+			t.Fatalf("rows=%d", len(rows))
+		}
+		page, pages := clampTelegramPage(0, len(rows))
+		if page != 0 || pages != 2 {
+			t.Fatalf("pagination=(%d,%d)", page, pages)
+		}
 	})
 }

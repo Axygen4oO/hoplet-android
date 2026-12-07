@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /**
- * Проверка DNS для VK: UDP A-запрос `login.vk.ru` на :53 или DoH POST (HTTP/2) на endpoint.
+ * Проверка резолвера туннеля через UDP или DoH.
  */
 object GoDnsProbe {
     private const val PROBE_HOST = "login.vk.ru"
@@ -57,7 +57,11 @@ object GoDnsProbe {
             }
     }
 
-    suspend fun check(goDnsArg: String, timeoutMs: Int = 2000): Result = withContext(Dispatchers.IO) {
+    suspend fun check(
+        goDnsArg: String,
+        timeoutMs: Int = 2000,
+        host: String = PROBE_HOST,
+    ): Result = withContext(Dispatchers.IO) {
         val parsed = SettingsStore.goDnsDisplayFromArg(goDnsArg)
         val targets = if (parsed.servers.isNotEmpty()) {
             parsed.servers
@@ -77,15 +81,15 @@ object GoDnsProbe {
         }
 
         val isDoh = SettingsStore.isDohGoDnsPreset(parsed.preset) || goDnsArg.trim().startsWith("doh:", ignoreCase = true)
-        val detail = if (isDoh) "DoH $PROBE_HOST" else "UDP DNS $PROBE_HOST"
+        val detail = if (isDoh) "DoH $host" else "UDP DNS $host"
 
         coroutineScope {
             val checks = targets.map { target ->
                 async {
                     val ok = if (isDoh) {
-                        probeDohEndpoint(resolveDohEndpoint(target), timeoutMs)
+                        probeDohEndpoint(resolveDohEndpoint(target), host, timeoutMs)
                     } else {
-                        probeDnsServer(target, timeoutMs)
+                        probeDnsServer(target, host, timeoutMs)
                     }
                     target to ok
                 }
@@ -108,6 +112,7 @@ object GoDnsProbe {
         customRaw: String = "",
         dohCustomRaw: String = "",
         timeoutMs: Int = 2000,
+        host: String = PROBE_HOST,
     ): Result {
         val normalized = SettingsStore.normalizeGoDnsPreset(preset)
         val arg = when (normalized) {
@@ -121,7 +126,7 @@ object GoDnsProbe {
             }
             else -> normalized
         }
-        return check(arg, timeoutMs)
+        return check(arg, timeoutMs, host)
     }
 
     private fun resolveDohEndpoint(target: String): String {
@@ -136,10 +141,10 @@ object GoDnsProbe {
         }
     }
 
-    private fun probeDohEndpoint(endpoint: String, timeoutMs: Int): Boolean {
+    private fun probeDohEndpoint(endpoint: String, host: String, timeoutMs: Int): Boolean {
         return try {
             val txId = Random.nextInt(0, 0x10000)
-            val query = buildDnsQuery(txId, PROBE_HOST)
+            val query = buildDnsQuery(txId, host)
             val timeout = timeoutMs.coerceIn(500, 5000).toLong()
             val client = OkHttpClient.Builder()
                 .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
@@ -185,10 +190,10 @@ object GoDnsProbe {
         }
     }
 
-    private fun probeDnsServer(serverIp: String, timeoutMs: Int): Boolean {
+    private fun probeDnsServer(serverIp: String, host: String, timeoutMs: Int): Boolean {
         return try {
             val txId = Random.nextInt(0, 0x10000)
-            val query = buildDnsQuery(txId, PROBE_HOST)
+            val query = buildDnsQuery(txId, host)
             DatagramSocket().use { socket ->
                 socket.soTimeout = timeoutMs.coerceIn(500, 5000)
                 val addr = InetAddress.getByName(serverIp)

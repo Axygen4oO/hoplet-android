@@ -4,6 +4,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.TimeoutCancellationException
@@ -11,6 +13,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 
 object PingHelper {
+    private val teamsPingMutex = Mutex()
     val pingResults = androidx.compose.runtime.mutableStateMapOf<String, Long>()
     val pingingState = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
 
@@ -18,7 +21,21 @@ object PingHelper {
      * Executes a ping command via the proxy-turn-vk Go binary in -ping-only mode.
      * Returns the latency in milliseconds, or -1 if it fails or times out.
      */
-    suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile): Long = withContext(Dispatchers.IO) {
+    suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile): Long {
+        val store = SettingsStore(context)
+        return if (store.vkTeamsCreds.first()) {
+            teamsPingMutex.withLock { measurePing(context, profile, store, teams = true) }
+        } else {
+            measurePing(context, profile, store, teams = false)
+        }
+    }
+
+    private suspend fun measurePing(
+        context: android.content.Context,
+        profile: ConnectionProfile,
+        store: SettingsStore,
+        teams: Boolean,
+    ): Long = withContext(Dispatchers.IO) {
         android.util.Log.d("PingHelper", "=== Starting ping for profile: ${profile.id} peer=${profile.peer} ===")
         try {
             val binaryPath = context.applicationInfo.nativeLibraryDir + "/libclient.so"
@@ -29,32 +46,32 @@ object PingHelper {
             }
             android.util.Log.d("PingHelper", "Binary exists: ${binaryFile.canExecute()}")
 
-            // We use the first hash if there are multiple
-            android.util.Log.d("PingHelper", "Raw vkHashes: '${profile.vkHashes}' (len=${profile.vkHashes.length})")
-            val parts = profile.vkHashes.split(Regex("[,\\s\\n]+"))
-            android.util.Log.d("PingHelper", "Split parts: $parts")
-            val firstHash = parts.firstOrNull { it.isNotBlank() } ?: ""
-            if (firstHash.isBlank()) {
-                android.util.Log.e("PingHelper", "No valid hash found in vkHashes='${profile.vkHashes}'")
-                return@withContext -1L
-            }
-            android.util.Log.d("PingHelper", "Hash: ${firstHash.take(8)}... Peer: ${profile.peer}")
-
-            val store = SettingsStore(context)
             val manualPorts = store.manualPortsEnabled.first()
-            val defaultPort = if (manualPorts) store.serverDtlsPort.first() else 56000
-            val peerWithPort = PeerAddress.ensurePort(profile.peer, defaultPort)
-
-            val goDnsArg = store.resolveGoDnsArg()
+            val mode = profile.transportMode.resolveForRuntime()
+            val dtlsPort = PeerAddress.port(profile.peer) ?: if (manualPorts) store.serverDtlsPort.first() else 56000
+            val port = when {
+                mode.isRawTun() -> if (manualPorts) store.serverRawPort.first() else 56003
+                mode.isDirect() -> profile.directPort.takeIf { it in 1..65535 } ?: 56002
+                else -> dtlsPort
+            }
+            val peerWithPort = PeerAddress.ensurePort(PeerAddress.host(profile.peer), port)
+            val deviceId = android.provider.Settings.Secure.getString(
+                context.contentResolver, android.provider.Settings.Secure.ANDROID_ID,
+            ) ?: "unknown"
             val cmd = mutableListOf(
-                binaryPath,
-                "-ping-only",
-                "-peer", peerWithPort,
-                "-vk", firstHash,
-                "-password", profile.password,
-                "-go-dns", goDnsArg,
+                binaryPath, "-ping-only", "-peer", peerWithPort, "-password", profile.password,
+                "-device-id", deviceId, "-transport", mode.toPersistedValue(),
+                "-go-dns", store.resolveGoDnsArg(), "-obfs", store.obfsMode.first(),
             )
-            android.util.Log.d("PingHelper", "Command: ${cmd.joinToString(" ") { if (it == profile.password) "***" else it }}")
+            if (mode.isRawTun()) cmd.addAll(listOf("-mode", "rawtun"))
+            if (teams) {
+                val cache = java.io.File(context.filesDir, "teams_ping_creds.json")
+                cmd.addAll(listOf("-vk-auth", SettingsStore.VK_AUTH_TEAMS, "-teams-cache", cache.absolutePath))
+            } else {
+                val invitations = SettingsStore.normalizeVkHashes(profile.vkHashes).substringBefore(",")
+                if (invitations.isBlank()) return@withContext -1L
+                cmd.addAll(listOf("-vk", invitations))
+            }
 
             val processBuilder = ProcessBuilder(cmd)
             processBuilder.directory(context.filesDir)

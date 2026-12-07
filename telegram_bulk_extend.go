@@ -77,6 +77,10 @@ func handleAdminBulkExtendCallback(token string, adminID int64, data string, mes
 		return true
 
 	case adminBulkExtendConfirmCallback:
+		if tgState.BulkExtendDays <= 0 || !adminBulkExtendHasSelectedGroups() {
+			editTelegram(token, adminID, messageID, "⚠️ Это подтверждение устарело. Запустите массовое продление заново.", cabinetKeyboard([]map[string]interface{}{cabinetButton("◀️ К подпискам", "panel_subs")}))
+			return true
+		}
 		req := AdminUsersExtendAllRequest{
 			Days:           tgState.BulkExtendDays,
 			IncludeActive:  tgState.BulkExtendIncludeActive,

@@ -2,10 +2,23 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
 )
+
+const (
+	minSubscriptionDeviceLimit = 1
+	maxSubscriptionDeviceLimit = 10
+)
+
+func validateSubscriptionDeviceLimit(limit int) error {
+	if limit < minSubscriptionDeviceLimit || limit > maxSubscriptionDeviceLimit {
+		return fmt.Errorf("device limit must be between %d and %d", minSubscriptionDeviceLimit, maxSubscriptionDeviceLimit)
+	}
+	return nil
+}
 
 func createSubscription(email, plan string, devices int) (string, error) {
 	expires := time.Now()
@@ -43,12 +56,7 @@ func createSubscription(email, plan string, devices int) (string, error) {
 		VkHash:     strings.Join(db.VKHashes, ","),
 	}
 
-	log.Printf(
-		"[SUBSCRIPTION] Create: email=%s vk_hashes=%q ports=%q",
-		email,
-		entry.VkHash,
-		entry.Ports,
-	)
+	log.Printf("[SUBSCRIPTION] Create requested: vk_hashes=%d", len(db.VKHashes))
 
 	db.Passwords[password] = entry
 	saveDBLocked()
@@ -134,23 +142,27 @@ func changeSubscriptionPlan(user *UserAccount, plan string) error {
 	return nil
 }
 
-func changeSubscriptionDeviceLimit(user *UserAccount, limit int) error {
-
-	if user.SubscriptionID == "" {
-		return errors.New("subscription not linked")
+func changeSubscriptionDeviceLimit(subscriptionID string, limit int) error {
+	if err := validateSubscriptionDeviceLimit(limit); err != nil {
+		return err
 	}
 
-	entry, ok := db.Passwords[user.SubscriptionID]
+	if subscriptionID == "" {
+		return errors.New("subscription id required")
+	}
+
+	entry, ok := db.Passwords[subscriptionID]
 	if !ok || entry == nil {
 		return errors.New("subscription not found")
 	}
 	previous := snapshotSubscriptionState(entry)
 
 	entry.MaxDevices = limit
-	user.DeviceLimit = limit
+	if user, linked := findUserBySubscriptionID(subscriptionID); linked && user != nil {
+		user.DeviceLimit = limit
+	}
 
-	syncUserSubscription(user)
-	recordSubscriptionTransitionLocked(user.SubscriptionID, previous, snapshotSubscriptionState(entry), time.Now())
+	recordSubscriptionTransitionLocked(subscriptionID, previous, snapshotSubscriptionState(entry), time.Now())
 
 	saveDBLocked()
 

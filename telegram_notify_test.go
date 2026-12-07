@@ -458,6 +458,23 @@ func TestNonAdminNotifyDenied(t *testing.T) {
 	})
 }
 
+func TestNotificationWizardRejectsOversizedText(t *testing.T) {
+	withTelegramRecorder(t, func(_ *telegramRecorderTransport) {
+		resetNotificationComposeState()
+		tgState.NotificationStage = notificationStageTitle
+		if !handleNotificationInput("token", 1, strings.Repeat("x", maxNotificationTitle+1)) || tgState.NotificationStage != notificationStageTitle {
+			t.Fatal("oversized title advanced the wizard")
+		}
+		if !handleNotificationInput("token", 1, "Title") {
+			t.Fatal("valid title was not handled")
+		}
+		if !handleNotificationInput("token", 1, strings.Repeat("x", maxNotificationMessage+1)) || tgState.NotificationStage != notificationStageMessage {
+			t.Fatal("oversized message advanced the wizard")
+		}
+		resetNotificationComposeState()
+	})
+}
+
 func TestNotificationManagementDeleteCallback(t *testing.T) {
 	withNotificationTestDB(t, &Database{
 		Passwords: map[string]*PasswordEntry{}, Devices: map[string]*ClientDevice{},

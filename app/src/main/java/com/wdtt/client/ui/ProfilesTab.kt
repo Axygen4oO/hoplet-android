@@ -33,10 +33,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -44,7 +44,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,8 +66,8 @@ import com.wdtt.client.toPersistedValue
 import android.widget.Toast
 import org.json.JSONObject
 import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
+import javax.net.ssl.SSLException
 import com.wdtt.client.SettingsStore
 import com.wdtt.client.PushRegistrationClient
 import kotlinx.coroutines.launch
@@ -94,6 +94,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SnackbarDuration
 import com.wdtt.client.ui.components.HopletSubscriptionCard
 import com.wdtt.client.ui.components.AdminContactCard
+import com.wdtt.client.ControlApi
 import com.wdtt.client.CachedSubscriptionStatus
 import com.wdtt.client.SubscriptionDisplayState
 import com.wdtt.client.remainingSubscriptionText
@@ -101,7 +102,9 @@ import com.wdtt.client.subscriptionDaysLeft
 import com.wdtt.client.subscriptionDisplayState
 import com.wdtt.client.subscriptionExpiredText
 import com.wdtt.client.subscriptionExpiryText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -355,6 +358,7 @@ fun ProfilesTab(
             profiles
         }
     }
+    val vkTeamsCreds by settingsStore.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
     val currentPeer by settingsStore.peer.collectAsStateWithLifecycle(initialValue = "")
     val currentHashes by settingsStore.vkHashes.collectAsStateWithLifecycle(initialValue = "")
     val currentWorkers by settingsStore.workersPerHash.collectAsStateWithLifecycle(initialValue = 16)
@@ -471,107 +475,63 @@ fun ProfilesTab(
         onImportHandled()
     }
 
-    fun refreshProfileDeviceStatus(profile: ConnectionProfile) {
-        val androidId = android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: "unknown"
-        val dtlsPort = if (savedManualPortsEnabled) savedServerDtlsPort else 56000
-        deviceStatuses = deviceStatuses + (profile.id to (deviceStatuses[profile.id] ?: ProfileDeviceStatus()).copy(isLoading = true))
-        scope.launch {
-            val status = fetchProfileStatus(profile.peer, dtlsPort, profile.password, androidId)
-            if (status != null) {
-                val fresh = status.copy(isLoading = false, isError = false, isStale = false)
-                deviceStatuses = deviceStatuses + (profile.id to fresh)
-                scope.launch {
-                    settingsStore.saveCachedSubscriptionStatus(profile.id, fresh.toCachedSubscriptionStatus())
-                }
-            } else {
-                val previous = deviceStatuses[profile.id]
-                // При offline/временной ошибке оставляем последний корректный статус
-                // и явно помечаем его устаревшим.
-                deviceStatuses = if (previous != null && !previous.isError) {
-                    deviceStatuses + (profile.id to previous.copy(isLoading = false, isStale = true))
-                } else {
-                    deviceStatuses + (profile.id to ProfileDeviceStatus(isError = true))
-                }
+    val statusPort = if (savedManualPortsEnabled) savedServerDtlsPort else 56000
+    val statusDeviceId = remember(context) {
+        android.provider.Settings.Secure.getString(
+            context.contentResolver, android.provider.Settings.Secure.ANDROID_ID
+        ) ?: "unknown"
+    }
+    val statusRequests = remember { mutableSetOf<String>() }
+    val registeredDeviceNames = remember(statusPort) { mutableSetOf<ConnectionProfile>() }
+    val latestProfiles by rememberUpdatedState(profiles)
+    val latestStatusPort by rememberUpdatedState(statusPort)
+
+    suspend fun loadProfileDeviceStatus(profile: ConnectionProfile) {
+        if (!statusRequests.add(profile.id)) return
+        try {
+            val previous = deviceStatuses[profile.id]?.takeUnless { it.isLoading || it.isError }
+                ?: settingsStore.getCachedSubscriptionStatus(profile.id)?.toProfileDeviceStatus()
+            deviceStatuses = deviceStatuses + (profile.id to
+                (previous ?: ProfileDeviceStatus(isLoading = true)))
+
+            val response = fetchProfileStatus(profile.peer, statusPort, profile.password, statusDeviceId)
+            val fresh = response?.takeUnless { it.isError }
+            val current = latestProfiles.firstOrNull { it.id == profile.id }
+            if (current?.peer != profile.peer || current.password != profile.password || latestStatusPort != statusPort) return
+
+            val status = fresh ?: previous?.copy(isStale = true) ?: response ?: ProfileDeviceStatus(isError = true)
+            deviceStatuses = deviceStatuses + (profile.id to status)
+            if (fresh != null && fresh != previous?.copy(isStale = false)) {
+                settingsStore.saveCachedSubscriptionStatus(profile.id, fresh.toCachedSubscriptionStatus())
             }
+            if (fresh?.isCurrentBound == true && profile !in registeredDeviceNames &&
+                sendDeviceName(profile.peer, statusPort, profile.password, statusDeviceId, DeviceInfo.getDeviceName())
+            ) {
+                registeredDeviceNames.add(profile)
+            }
+        } finally {
+            statusRequests.remove(profile.id)
         }
+    }
+
+    fun refreshProfileDeviceStatus(profile: ConnectionProfile) {
+        scope.launch { loadProfileDeviceStatus(profile) }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, profiles, currentProfileId) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                val active = profiles.firstOrNull { it.id == currentProfileId } ?: profiles.firstOrNull()
-                if (active != null && active.password.isNotBlank() && active.peer.isNotBlank()) {
-                    refreshProfileDeviceStatus(active)
+    LaunchedEffect(lifecycleOwner, profiles, currentProfileId, statusPort) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val configured = profiles.filter { it.password.isNotBlank() && it.peer.isNotBlank() }
+            val active = configured.firstOrNull { it.id == currentProfileId } ?: configured.firstOrNull()
+            var refreshAll = true
+            while (configured.isNotEmpty()) {
+                coroutineScope {
+                    val targets = if (refreshAll) configured else listOfNotNull(active)
+                    targets.forEach { profile -> launch { loadProfileDeviceStatus(profile) } }
                 }
+                refreshAll = false
+                kotlinx.coroutines.delay(30_000)
             }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(profiles.map { it.id }) {
-        profiles.forEach { profile ->
-            if (deviceStatuses[profile.id] == null) {
-                settingsStore.getCachedSubscriptionStatus(profile.id)?.let { cached ->
-                    deviceStatuses = deviceStatuses + (profile.id to cached.toProfileDeviceStatus())
-                }
-            }
-        }
-    }
-
-    LaunchedEffect(profiles) {
-        val androidId = android.provider.Settings.Secure.getString(
-            context.contentResolver,
-            android.provider.Settings.Secure.ANDROID_ID
-        ) ?: "unknown"
-
-        val dtlsPort = if (savedManualPortsEnabled) savedServerDtlsPort else 56000
-
-        val sentNames = mutableSetOf<String>()
-
-        while (true) {
-            profiles.forEach { profile ->
-                if (profile.password.isNotBlank() && profile.peer.isNotBlank()) {
-                    launch {
-                        val status = fetchProfileStatus(
-                            profile.peer,
-                            dtlsPort,
-                            profile.password,
-                            androidId
-                        )
-
-                        if (sentNames.add(profile.id)) {
-                            android.util.Log.d("WDTT", "About to send device name for ${profile.name}")
-                            sendDeviceName(
-                                peer = profile.peer,
-                                dtlsPort = dtlsPort,
-                                password = profile.password,
-                                deviceId = androidId,
-                                deviceName = DeviceInfo.getDeviceName()
-                            )
-                        }
-
-                        if (status != null) {
-                            val fresh = status.copy(isLoading = false, isError = false, isStale = false)
-                            val previous = deviceStatuses[profile.id]
-                            deviceStatuses = deviceStatuses + (profile.id to fresh)
-                            if (previous == null || previous.withoutTransientFlags() != fresh.withoutTransientFlags()) {
-                                settingsStore.saveCachedSubscriptionStatus(profile.id, fresh.toCachedSubscriptionStatus())
-                            }
-                        } else {
-                            val previous = deviceStatuses[profile.id]
-                            deviceStatuses = if (previous != null && !previous.isError) {
-                                deviceStatuses + (profile.id to previous.copy(isLoading = false, isStale = true))
-                            } else {
-                                deviceStatuses + (profile.id to ProfileDeviceStatus(isError = true))
-                            }
-                        }
-                    }
-                }
-            }
-
-            kotlinx.coroutines.delay(8000)
         }
     }
 
@@ -599,7 +559,7 @@ fun ProfilesTab(
         val port = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000
         val password = passwordInput
         
-        if (name.isBlank() || peer.isBlank() || (!useGlobalHashesInput && hashes.isBlank()) || password.isBlank()) {
+        if (name.isBlank() || peer.isBlank() || (!vkTeamsCreds && !useGlobalHashesInput && hashes.isBlank()) || password.isBlank()) {
             editorVisible = true // Revert if validation fails
             return
         }
@@ -911,8 +871,9 @@ fun ProfilesTab(
                             if (success) {
                                 Toast.makeText(context, if (unbindOnlyCurrent) "Устройство успешно отвязано!" else "Все привязки успешно сброшены!", Toast.LENGTH_SHORT).show()
                                 val status = fetchProfileStatus(target.peer, dtlsPort, target.password, androidId)
-                                if (status != null) {
+                                if (status != null && !status.isError) {
                                     deviceStatuses = deviceStatuses + (target.id to status)
+                                    settingsStore.saveCachedSubscriptionStatus(target.id, status.toCachedSubscriptionStatus())
                                 } else {
                                     deviceStatuses = deviceStatuses + (target.id to ProfileDeviceStatus(isError = true))
                                 }
@@ -982,7 +943,7 @@ fun ProfilesTab(
                         Text("Хешей: $hashCount", style = MaterialTheme.typography.bodyMedium)
                     }
 
-                    if (profile.vkHashes.isBlank()) {
+                    if (!vkTeamsCreds && profile.vkHashes.isBlank()) {
                         AppSectionCard(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1314,13 +1275,14 @@ fun ProfilesTab(
             } else {
                 profile.vkHashes
             }
-            effectiveHashes.isBlank() || profile.password.isBlank()
+            (!vkTeamsCreds && effectiveHashes.isBlank()) || profile.password.isBlank()
         }
 
         val activeProfile = profiles.firstOrNull { it.id == currentProfileId } ?: profiles.firstOrNull()
         val activeStatus = activeProfile?.let { deviceStatuses[it.id] }
         val displayState = when {
-            activeProfile == null -> SubscriptionDisplayState.MISSING
+            activeProfile == null || activeProfile.peer.isBlank() || activeProfile.password.isBlank() ->
+                        SubscriptionDisplayState.MISSING
             activeStatus == null || activeStatus.isLoading && !activeStatus.isStale -> SubscriptionDisplayState.ACTIVE
             activeStatus.isError -> SubscriptionDisplayState.ACTIVE
             else -> subscriptionDisplayState(
@@ -1460,7 +1422,7 @@ fun ProfilesTab(
                                 } else {
                                     profile.vkHashes
                                 }
-                                val hasIssue = effectiveHashes.isBlank() || profile.password.isBlank()
+                                val hasIssue = (!vkTeamsCreds && effectiveHashes.isBlank()) || profile.password.isBlank()
                                 val groupName = groups.firstOrNull { it.id == profile.groupId }?.name
 
                                 val dismissState = rememberDismissState(
@@ -1596,7 +1558,7 @@ fun ProfilesTab(
                                             groupName = groupName,
                                             isActive = isActive,
                                             hasIssue = hasIssue,
-                                            missingHashes = effectiveHashes.isBlank(),
+                                            missingHashes = !vkTeamsCreds && effectiveHashes.isBlank(),
                                             pingMs = pingResults[profile.id],
                                             isPinging = pingingState[profile.id] == true,
                                             status = deviceStatuses[profile.id],
@@ -2420,6 +2382,13 @@ private fun SubscriptionOverviewCard(
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.error,
                 )
+                if (status.hasTlsError) {
+                    Text(
+                        text = "Серверу нужен HTTPS с доверенным сертификатом для адреса из профиля.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
                 OutlinedButton(
                     onClick = onRetry,
                     modifier = Modifier.fillMaxWidth(),
@@ -2524,43 +2493,26 @@ private fun SubscriptionOverviewCard(
         }
 
         if (effectiveStatus != null && state != SubscriptionDisplayState.MISSING) {
-            val maxDevices = effectiveStatus.maxDevices.coerceAtLeast(1)
-            val boundDevices = effectiveStatus.boundDevices.coerceIn(0, maxDevices)
-            Text(
-                text = "Устройства",
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.onSurfaceVariant,
-            )
+            val boundDevices = effectiveStatus.boundDevices
+            val availableDevices = (effectiveStatus.maxDevices - boundDevices).coerceAtLeast(0)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Text(
-                    text = "$boundDevices / $maxDevices",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.onSurface,
-                )
-                Text(
-                    text = "подключено",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
+                Column(Modifier.weight(1f)) {
+                    Text("Привязано устройств", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Text(boundDevices.toString(), style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("Доступно ещё", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Text(availableDevices.toString(), style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                }
             }
-            LinearProgressIndicator(
-                progress = { (boundDevices.toFloat() / maxDevices.toFloat()).coerceIn(0f, 1f) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(5.dp)
-                    .clip(RoundedCornerShape(999.dp)),
-                color = accent,
-                trackColor = accent.copy(alpha = 0.14f),
-            )
         }
 
         if (effectiveStatus?.isStale == true) {
             Text(
-                text = "Офлайн: показано последнее состояние",
+                text = "Показаны последние полученные данные",
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.onSurfaceVariant,
             )
@@ -3126,7 +3078,8 @@ data class ProfileDeviceStatus(
     val isMainPassword: Boolean = false,
     val isError: Boolean = false,
     val isLoading: Boolean = false,
-    val isStale: Boolean = false
+    val isStale: Boolean = false,
+    val hasTlsError: Boolean = false,
 )
 
 enum class SubscriptionStatus { ACTIVE, EXPIRED, BLOCKED, MISSING }
@@ -3140,8 +3093,7 @@ private suspend fun fetchProfileStatus(
     var conn: HttpURLConnection? = null
     try {
         val encodedDevice = URLEncoder.encode(deviceId, "UTF-8")
-        val url = URL("http://${PeerAddress.httpEndpoint(peer, dtlsPort)}/api/profile/status")
-        conn = url.openConnection() as HttpURLConnection
+        conn = ControlApi.openSubscription(PeerAddress.httpEndpoint(peer, dtlsPort), "/api/profile/status")
         conn.requestMethod = "POST"
         conn.connectTimeout = 4000
         conn.readTimeout = 4000
@@ -3156,6 +3108,7 @@ private suspend fun fetchProfileStatus(
         if (responseCode == 200) {
             val text = conn.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(text)
+            if (json.optInt("bound_devices", -1) < 0 || json.optLong("expires_at", -1) < 0) return@withContext null
             ProfileDeviceStatus(
                 maxDevices = json.optInt("max_devices", 1).coerceAtLeast(1),
                 boundDevices = json.optInt("bound_devices", 0).coerceAtLeast(0),
@@ -3171,21 +3124,23 @@ private suspend fun fetchProfileStatus(
                     "subscription_plan",
                     json.optString("plan", json.optString("tariff", ""))
                 ),
-                isMainPassword = json.optBoolean("is_main_password", false)
+                isMainPassword = json.optBoolean("is_main_password", false),
             )
+        } else if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+            ProfileDeviceStatus(subscriptionStatus = SubscriptionStatus.MISSING)
         } else {
             null
         }
-    } catch (e: Exception) {
-        e.printStackTrace()
+    } catch (_: SSLException) {
+        ProfileDeviceStatus(isError = true, hasTlsError = true)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
         null
     } finally {
         conn?.disconnect()
     }
 }
-
-private fun ProfileDeviceStatus.withoutTransientFlags(): ProfileDeviceStatus =
-    copy(isError = false, isLoading = false, isStale = false)
 
 private fun ProfileDeviceStatus.toCachedSubscriptionStatus(): CachedSubscriptionStatus =
     CachedSubscriptionStatus(
@@ -3225,19 +3180,12 @@ private suspend fun sendDeviceName(
     password: String,
     deviceId: String,
     deviceName: String
-) = withContext(Dispatchers.IO) {
+): Boolean = withContext(Dispatchers.IO) {
     var conn: HttpURLConnection? = null
 
     try {
         val endpoint = PeerAddress.httpEndpoint(peer, dtlsPort)
-        val url = URL("http://$endpoint/api/device/name")
-
-        android.util.Log.d("WDTT", "sendDeviceName()")
-        android.util.Log.d("WDTT", "endpoint = $endpoint")
-        android.util.Log.d("WDTT", "url = $url")
-        android.util.Log.d("WDTT", "deviceName = $deviceName")
-
-        conn = url.openConnection() as HttpURLConnection
+        conn = ControlApi.openSubscription(endpoint, "/api/device/name")
         conn.requestMethod = "POST"
         conn.connectTimeout = 4000
         conn.readTimeout = 4000
@@ -3254,12 +3202,11 @@ private suspend fun sendDeviceName(
             it.write(json.toString().toByteArray(Charsets.UTF_8))
         }
 
-        val code = conn.responseCode
-
-        android.util.Log.d("WDTT", "responseCode = $code")
-
-    } catch (e: Exception) {
-        android.util.Log.e("WDTT", "sendDeviceName failed", e)
+        conn.responseCode == HttpURLConnection.HTTP_OK
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
     } finally {
         conn?.disconnect()
     }
@@ -3273,8 +3220,7 @@ private suspend fun sendUnbindRequest(
 ): Boolean = withContext(Dispatchers.IO) {
     var conn: HttpURLConnection? = null
     try {
-        val url = URL("http://${PeerAddress.httpEndpoint(peer, dtlsPort)}/api/profile/unbind")
-        conn = url.openConnection() as HttpURLConnection
+        conn = ControlApi.openSubscription(PeerAddress.httpEndpoint(peer, dtlsPort), "/api/profile/unbind")
         conn.requestMethod = "POST"
         conn.connectTimeout = 4000
         conn.readTimeout = 4000

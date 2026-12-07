@@ -12,6 +12,9 @@ const (
 	notificationStageMessage  = "message"
 	notificationStageConfirm  = "confirm"
 	notificationPanelCallback = "nt"
+	notificationPageSize      = 8
+	maxNotificationTitle      = 200
+	maxNotificationMessage    = 3500
 )
 
 func startNotificationWizard(token string, adminID int64) {
@@ -38,7 +41,11 @@ func handleNotificationPanelAction(token string, adminID int64, data string, mes
 	}
 	switch {
 	case data == notificationPanelCallback || data == "nt_refresh":
-		showNotificationManagement(token, adminID, messageID)
+		showNotificationManagementPage(token, adminID, messageID, 0)
+		return true
+	case strings.HasPrefix(data, "nt_p_"):
+		page, _ := strconv.Atoi(strings.TrimPrefix(data, "nt_p_"))
+		showNotificationManagementPage(token, adminID, messageID, page)
 		return true
 	case data == "nt_new":
 		startNotificationWizard(token, adminID)
@@ -87,19 +94,37 @@ func notificationHistorySnapshot() []NotificationRecord {
 }
 
 func showNotificationManagement(token string, adminID int64, messageID int) {
+	showNotificationManagementPage(token, adminID, messageID, 0)
+}
+
+func showNotificationManagementPage(token string, adminID int64, messageID, page int) {
 	items := notificationHistorySnapshot()
+	page, pages := clampTelegramPageWithSize(page, len(items), notificationPageSize)
+	start, end := page*notificationPageSize, (page+1)*notificationPageSize
+	if end > len(items) {
+		end = len(items)
+	}
 	var text strings.Builder
 	text.WriteString("🔔 УВЕДОМЛЕНИЯ\n\nПоследние уведомления:\n")
 	if len(items) == 0 {
 		text.WriteString("\nУведомлений пока нет.")
 	}
-	keyboard := make([][]map[string]interface{}, 0, len(items)+3)
-	for index, item := range items {
-		fmt.Fprintf(&text, "\n%d. %s\n   %s\n", index+1, item.Title, formatTelegramNotificationTime(item.CreatedAt))
+	keyboard := make([][]map[string]interface{}, 0, notificationPageSize+4)
+	for index, item := range items[start:end] {
+		fmt.Fprintf(&text, "\n%d. %s\n   %s\n", start+index+1, item.Title, formatTelegramNotificationTime(item.CreatedAt))
 		keyboard = append(keyboard, []map[string]interface{}{{
 			"text": fmt.Sprintf("Открыть #%d", item.ID), "callback_data": fmt.Sprintf("nt_v_%d", item.ID),
 		}})
 	}
+	pageRow := []map[string]interface{}{}
+	if page > 0 {
+		pageRow = append(pageRow, map[string]interface{}{"text": "⬅️", "callback_data": fmt.Sprintf("nt_p_%d", page-1)})
+	}
+	pageRow = append(pageRow, map[string]interface{}{"text": fmt.Sprintf("%d/%d", page+1, pages), "callback_data": fmt.Sprintf("nt_p_%d", page)})
+	if page+1 < pages {
+		pageRow = append(pageRow, map[string]interface{}{"text": "➡️", "callback_data": fmt.Sprintf("nt_p_%d", page+1)})
+	}
+	keyboard = append(keyboard, pageRow)
 	keyboard = append(keyboard,
 		[]map[string]interface{}{{"text": "➕ Новое уведомление", "callback_data": "nt_new"}},
 		[]map[string]interface{}{{"text": "📢 Отправить push всем", "callback_data": "push_new"}, {"text": "👤 Push пользователю", "callback_data": "push_user"}},
@@ -107,6 +132,20 @@ func showNotificationManagement(token string, adminID int64, messageID int) {
 		[]map[string]interface{}{{"text": "◀️ Назад", "callback_data": "nt_back"}},
 	)
 	editTelegramPlain(token, adminID, messageID, text.String(), map[string]interface{}{"inline_keyboard": keyboard})
+}
+
+func clampTelegramPageWithSize(page, count, size int) (int, int) {
+	if page < 0 {
+		page = 0
+	}
+	pages := (count + size - 1) / size
+	if pages < 1 {
+		pages = 1
+	}
+	if page >= pages {
+		page = pages - 1
+	}
+	return page, pages
 }
 
 func notificationDeleteMenuCallback(items []NotificationRecord) string {
@@ -124,7 +163,7 @@ func showNotificationDetails(token string, adminID int64, messageID int, id int6
 	}
 	text := fmt.Sprintf("🔔 Уведомление #%d\n\nЗаголовок:\n%s\n\nТекст:\n%s\n\nСоздано:\n%s", item.ID, item.Title, item.Message, formatTelegramNotificationTime(item.CreatedAt))
 	keyboard := [][]map[string]interface{}{
-		{{"text": "🗑 Удалить", "callback_data": fmt.Sprintf("nt_d_%d", item.ID)}, {"text": "📤 Повторно отправить", "callback_data": fmt.Sprintf("nt_r_%d", item.ID)}},
+		{{"text": "🗑 Удалить", "callback_data": fmt.Sprintf("nt_d_%d", item.ID)}, {"text": "📤 Повторно отправить", "callback_data": telegramSensitiveCallback(fmt.Sprintf("nt_r_%d", item.ID))}},
 		{{"text": "◀️ Назад", "callback_data": "nt_refresh"}},
 	}
 	editTelegramPlain(token, adminID, messageID, text, map[string]interface{}{"inline_keyboard": keyboard})
@@ -136,7 +175,7 @@ func showNotificationDeleteConfirmation(token string, adminID int64, messageID i
 		return
 	}
 	keyboard := [][]map[string]interface{}{
-		{{"text": "✅ Да, удалить", "callback_data": fmt.Sprintf("nt_dc_%d", id)}},
+		{{"text": "✅ Да, удалить", "callback_data": telegramSensitiveCallback(fmt.Sprintf("nt_dc_%d", id))}},
 		{{"text": "❌ Отмена", "callback_data": fmt.Sprintf("nt_v_%d", id)}},
 	}
 	editTelegramPlain(token, adminID, messageID, "Вы действительно хотите удалить уведомление?", map[string]interface{}{"inline_keyboard": keyboard})
@@ -177,6 +216,10 @@ func handleNotificationInput(token string, adminID int64, text string) bool {
 			sendTelegramPlain(token, adminID, "Заголовок уведомления должен быть в одной строке.", nil)
 			return true
 		}
+		if len([]rune(title)) > maxNotificationTitle {
+			sendTelegramPlain(token, adminID, fmt.Sprintf("Заголовок уведомления не должен превышать %d символов.", maxNotificationTitle), nil)
+			return true
+		}
 
 		tgState.NotificationTitle = title
 		tgState.NotificationStage = notificationStageMessage
@@ -194,6 +237,10 @@ func handleNotificationInput(token string, adminID int64, text string) bool {
 		message := strings.TrimSpace(normalizeTelegramText(text))
 		if message == "" {
 			sendTelegramPlain(token, adminID, "Текст уведомления не может быть пустым.", nil)
+			return true
+		}
+		if len([]rune(message)) > maxNotificationMessage {
+			sendTelegramPlain(token, adminID, fmt.Sprintf("Текст уведомления не должен превышать %d символов.", maxNotificationMessage), nil)
 			return true
 		}
 		if tgState.NotificationIgnoreNextDuplicateMessage && message == tgState.NotificationTitle {

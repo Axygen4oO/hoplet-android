@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -26,11 +27,21 @@ class SettingsStore(context: Context) {
     companion object {
         /** Макс. потоков при входе через аккаунт VK (лимит TURN relay на звонок). */
         const val VK_ACCOUNT_MAX_WORKERS = 4
+        const val MAX_VK_WORKER_ACCOUNTS = 4
         /** Потоков в одной группе Go-клиента (workersPerGroup). */
         const val WORKERS_PER_VK_GROUP = 9
         const val MAX_VK_HASHES = 4
         const val VK_HASH_SOURCE_SERVER = "SERVER"
         const val VK_HASH_SOURCE_LOCAL = "LOCAL"
+        const val VK_AUTH_TEAMS = "teams"
+        const val TEAMS_MAX_WORKERS = 54
+        const val DEFAULT_CALL_SOURCE = VK_HASH_SOURCE_SERVER
+
+        fun teamsWorkers(workers: Int): Int =
+            workers.coerceIn(WORKERS_PER_VK_GROUP, TEAMS_MAX_WORKERS) / WORKERS_PER_VK_GROUP * WORKERS_PER_VK_GROUP
+
+        fun teamsCacheFile(context: Context): java.io.File =
+            java.io.File(context.filesDir, "teams_creds.json")
 
         /** Макс. потоков: 27 на каждый хеш (1→27, 2→54, 3→81, 4→108). */
         fun maxAnonymousWorkers(hashCount: Int): Int {
@@ -51,6 +62,10 @@ class SettingsStore(context: Context) {
         private val SERVER_VK_HASHES_CACHE = stringPreferencesKey("server_vk_hashes_cache")
         private val SERVER_VK_HASHES_CACHE_UPDATED_AT = longPreferencesKey("server_vk_hashes_cache_updated_at")
         private val VK_HASH_SOURCE = stringPreferencesKey("vk_hash_source")
+        private val VK_TEAMS_CREDS = booleanPreferencesKey("vk_teams_creds")
+        private val VK_CALL_SOURCE = stringPreferencesKey("vk_call_source")
+
+
         private val VK_HASH_SOURCE_SPLIT_MIGRATED = booleanPreferencesKey("vk_hash_source_split_migrated")
         private val GLOBAL_VK_HASHES = stringPreferencesKey("global_vk_hashes")
         private val SECONDARY_VK_HASH = stringPreferencesKey("secondary_vk_hash")
@@ -116,7 +131,11 @@ class SettingsStore(context: Context) {
         private val CAPTCHA_WBV_SOLVE_METHOD = stringPreferencesKey("captcha_wbv_solve_method") // "manual" or "auto"
 
         private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
+        private val VK_WORKER_ACCOUNTS = booleanPreferencesKey("vk_worker_accounts")
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
+
+
+
         private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset") // yandex/cloudflare/google/custom
         private val GO_DNS_CUSTOM = stringPreferencesKey("go_dns_custom")
         private val GO_DNS_DOH_CUSTOM = stringPreferencesKey("go_dns_doh_custom")
@@ -138,6 +157,8 @@ class SettingsStore(context: Context) {
         val CURRENT_PROFILE_NAME = stringPreferencesKey("current_profile_name")
 
         private val UPDATE_LAST_CHECK_AT = longPreferencesKey("update_last_check_at")
+        private val UPDATE_LAST_SUCCESS_AT = longPreferencesKey("update_last_success_at")
+        private val UPDATE_CHECKED_RELEASE = stringPreferencesKey("update_checked_release")
         private val UPDATE_LATEST_VERSION = stringPreferencesKey("update_latest_version")
         private val UPDATE_LAST_ERROR = stringPreferencesKey("update_last_error")
         private val UPDATE_CHECK_INTERVAL_HOURS = intPreferencesKey("update_check_interval_hours")
@@ -151,7 +172,6 @@ class SettingsStore(context: Context) {
         private val UPDATE_DOWNLOAD_STATE = stringPreferencesKey("update_download_state")
         private val UPDATE_CACHED_RELEASE_NOTES_VERSION = stringPreferencesKey("update_cached_release_notes_version")
         private val UPDATE_CACHED_RELEASE_NOTES = stringPreferencesKey("update_cached_release_notes")
-        private val UPDATE_CACHED_RELEASE_URL = stringPreferencesKey("update_cached_release_url")
         private val LAST_SERVER_NOTIFICATION_ID = longPreferencesKey("last_server_notification_id")
         private val CHANGELOG_SHOWN_VERSION_CODE = intPreferencesKey("changelog_shown_version_code")
         private val SUPPORT_NOTICE_SHOWN_VERSION_CODE = intPreferencesKey("support_notice_shown_version_code")
@@ -211,12 +231,14 @@ class SettingsStore(context: Context) {
         }
 
         fun normalizeVkHashSource(source: String?): String {
-            return if (source.equals(VK_HASH_SOURCE_LOCAL, ignoreCase = true)) {
-                VK_HASH_SOURCE_LOCAL
-            } else {
-                VK_HASH_SOURCE_SERVER
+            return when {
+                source.equals(VK_HASH_SOURCE_SERVER, ignoreCase = true) -> VK_HASH_SOURCE_SERVER
+                source.equals(VK_HASH_SOURCE_LOCAL, ignoreCase = true) -> VK_HASH_SOURCE_LOCAL
+                else -> DEFAULT_CALL_SOURCE
             }
         }
+
+        fun isServerCallSource(source: String): Boolean = source == VK_HASH_SOURCE_SERVER
 
         fun normalizeVkHashes(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
@@ -227,12 +249,16 @@ class SettingsStore(context: Context) {
                 .joinToString(",")
         }
 
-        fun normalizeObfsMode(mode: String?): String {
-            return if (mode.equals("video", ignoreCase = true)) "video" else "audio"
+        fun normalizeObfsMode(mode: String?): String = when (mode?.trim()?.lowercase()) {
+            "unified" -> "unified"
+            "video" -> "video"
+            else -> "audio"
         }
 
-        fun obfsModeDisplay(mode: String): String {
-            return if (normalizeObfsMode(mode) == "video") "Видеозвонок (H.264)" else "Аудиозвонок (OPUS)"
+        fun obfsModeDisplay(mode: String): String = when (normalizeObfsMode(mode)) {
+            "unified" -> "Голос + видео"
+            "video" -> "Видеозвонок (H.264)"
+            else -> "Аудиозвонок (Opus)"
         }
 
         /** DNS для Go-резолвера (login.vk.ru, api.vk.me). */
@@ -382,7 +408,16 @@ class SettingsStore(context: Context) {
     val localVkHashes: Flow<String> = dataStore.data.map { normalizeVkHashes(it[LOCAL_VK_HASHES] ?: "") }
     val serverVkHashesCache: Flow<String> = dataStore.data.map { normalizeVkHashes(it[SERVER_VK_HASHES_CACHE] ?: "") }
     val serverVkHashesCacheUpdatedAt: Flow<Long> = dataStore.data.map { it[SERVER_VK_HASHES_CACHE_UPDATED_AT] ?: 0L }
-    val vkHashSource: Flow<String> = dataStore.data.map { normalizeVkHashSource(it[VK_HASH_SOURCE]) }
+    val vkHashSource: Flow<String> = dataStore.data.map { prefs ->
+        val source = prefs[VK_HASH_SOURCE]
+        normalizeVkHashSource(if (source == null || source == VK_HASH_SOURCE_LOCAL || source == VK_HASH_SOURCE_SERVER) source else prefs[VK_CALL_SOURCE])
+    }
+
+    val vkTeamsCreds: Flow<Boolean> = dataStore.data.map { it[VK_TEAMS_CREDS] ?: true }
+
+    suspend fun saveVkTeamsCreds(enabled: Boolean) {
+        dataStore.edit { it[VK_TEAMS_CREDS] = enabled }
+    }
     val globalVkHashes: Flow<String> = appContext.dataStore.data.map { it[GLOBAL_VK_HASHES] ?: "" }
     val secondaryVkHash: Flow<String> = appContext.dataStore.data.map { it[SECONDARY_VK_HASH] ?: "" }
     val workersPerHash: Flow<Int> = dataStore.data.map { it[WORKERS_PER_HASH] ?: 16 }
@@ -460,6 +495,11 @@ class SettingsStore(context: Context) {
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
     val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "anonymous" }
+    internal val vkWorkerAccounts: Flow<Boolean> = dataStore.data.map { it[VK_WORKER_ACCOUNTS] ?: false }
+
+    internal suspend fun saveVkWorkerAccounts(enabled: Boolean) {
+        dataStore.edit { it[VK_WORKER_ACCOUNTS] = enabled }
+    }
     val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
     val goDnsPreset: Flow<String> = dataStore.data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
     val goDnsCustom: Flow<String> = dataStore.data.map { it[GO_DNS_CUSTOM] ?: "" }
@@ -473,6 +513,11 @@ class SettingsStore(context: Context) {
 
     // ═══ VPN Exclusions Mode ═══
     val isWhitelist: Flow<Boolean> = dataStore.data.map { it[IS_WHITELIST] ?: false }
+
+    internal val splitTunnelSelection = dataStore.data.map { prefs ->
+        val whitelist = prefs[IS_WHITELIST] == true
+        whitelist to packagesForMode(prefs, whitelist)
+    }
     val bypassRoutes: Flow<String> = dataStore.data.map { it[BYPASS_ROUTES] ?: "" }
     val bypassAutoRefresh: Flow<Boolean> = dataStore.data.map { it[BYPASS_AUTO_REFRESH] ?: true }
 
@@ -496,6 +541,9 @@ class SettingsStore(context: Context) {
     val currentProfileName: Flow<String> = dataStore.data.map { it[CURRENT_PROFILE_NAME] ?: "" }
 
     val updateLastCheckAt: Flow<Long> = dataStore.data.map { it[UPDATE_LAST_CHECK_AT] ?: 0L }
+    internal val checkedAppRelease: Flow<AppReleaseInfo?> = dataStore.data.map {
+        decodeCheckedRelease(it[UPDATE_CHECKED_RELEASE])
+    }
     val updateLatestVersion: Flow<String> = dataStore.data.map { it[UPDATE_LATEST_VERSION] ?: "" }
     val updateLastError: Flow<String> = dataStore.data.map { it[UPDATE_LAST_ERROR] ?: "" }
     val updateCheckIntervalHours: Flow<Int> = dataStore.data.map { it[UPDATE_CHECK_INTERVAL_HOURS] ?: 24 }
@@ -509,9 +557,6 @@ class SettingsStore(context: Context) {
     val updateDownloadState: Flow<AppUpdateDownloadSnapshot> = dataStore.data.map {
         decodeAppUpdateSnapshot(it[UPDATE_DOWNLOAD_STATE])
     }
-    val cachedReleaseNotesVersion: Flow<String> = dataStore.data.map { it[UPDATE_CACHED_RELEASE_NOTES_VERSION] ?: "" }
-    val cachedReleaseNotes: Flow<String> = dataStore.data.map { it[UPDATE_CACHED_RELEASE_NOTES] ?: "" }
-    val cachedReleaseUrl: Flow<String> = dataStore.data.map { it[UPDATE_CACHED_RELEASE_URL] ?: "" }
     val lastServerNotificationId: Flow<Long> = dataStore.data.map { it[LAST_SERVER_NOTIFICATION_ID] ?: 0L }
 
     val pushEnabled: Flow<Boolean> = dataStore.data.map { it[PUSH_ENABLED] ?: true }
@@ -612,6 +657,7 @@ class SettingsStore(context: Context) {
             prefs[subCachePlanKey(profileId)] = status.plan
             prefs[subCacheMainPasswordKey(profileId)] = status.isMainPassword
             prefs[subCacheSavedAtKey(profileId)] = status.savedAt.coerceAtLeast(0L)
+            prefs.remove(stringPreferencesKey("sub_cache_devices_$profileId"))
         }
     }
 
@@ -623,7 +669,7 @@ class SettingsStore(context: Context) {
         val maxDevices = (prefs[subCacheMaxDevicesKey(profileId)] ?: 1).coerceAtLeast(1)
         return CachedSubscriptionStatus(
             maxDevices = maxDevices,
-            boundDevices = (prefs[subCacheBoundDevicesKey(profileId)] ?: 0).coerceIn(0, maxDevices),
+            boundDevices = (prefs[subCacheBoundDevicesKey(profileId)] ?: 0).coerceAtLeast(0),
             activeDevices = (prefs[subCacheActiveDevicesKey(profileId)] ?: 0).coerceAtLeast(0),
             isCurrentBound = prefs[subCacheCurrentBoundKey(profileId)] ?: false,
             expiresAt = (prefs[subCacheExpiresAtKey(profileId)] ?: 0L).coerceAtLeast(0L),
@@ -634,12 +680,33 @@ class SettingsStore(context: Context) {
         )
     }
 
-    suspend fun saveUpdateState(lastCheckAt: Long, latestVersion: String, error: String) {
-        dataStore.edit { prefs ->
-            prefs[UPDATE_LAST_CHECK_AT] = lastCheckAt
-            prefs[UPDATE_LATEST_VERSION] = latestVersion
-            prefs[UPDATE_LAST_ERROR] = error
+    internal suspend fun nextAutomaticUpdateCheckAt(intervalMs: Long): Long {
+        val prefs = dataStore.data.first()
+        return nextUpdateCheckAt(
+            lastAttempt = prefs[UPDATE_LAST_CHECK_AT] ?: 0L,
+            lastSuccess = prefs[UPDATE_LAST_SUCCESS_AT] ?: 0L,
+            intervalMs = intervalMs,
+        )
+    }
+
+    internal suspend fun saveUpdateCheck(outcome: UpdateCheckOutcome): UpdateCheckOutcome {
+        val prefs = dataStore.edit { values ->
+            values[UPDATE_LAST_CHECK_AT] = outcome.checkedAt
+            values[UPDATE_LAST_ERROR] = outcome.errorMessage
+            outcome.release?.let { release ->
+                val previous = decodeCheckedRelease(values[UPDATE_CHECKED_RELEASE])
+                val legacyNotes = values[UPDATE_CACHED_RELEASE_NOTES].orEmpty()
+                    .takeIf { values[UPDATE_CACHED_RELEASE_NOTES_VERSION] == release.versionTag }
+                val merged = mergeReleaseInfo(previous, release).let {
+                    if (it.releaseNotes.isBlank() && legacyNotes != null) it.copy(releaseNotes = legacyNotes) else it
+                }
+                values[UPDATE_CHECKED_RELEASE] = encodeCheckedRelease(merged)
+                values[UPDATE_LATEST_VERSION] = merged.versionTag
+                values[UPDATE_LAST_SUCCESS_AT] = outcome.checkedAt
+            }
         }
+        if (outcome.release == null) return outcome
+        return outcome.copy(release = decodeCheckedRelease(prefs[UPDATE_CHECKED_RELEASE]) ?: outcome.release)
     }
 
     suspend fun saveUpdateCheckIntervalHours(hours: Int) {
@@ -682,6 +749,20 @@ class SettingsStore(context: Context) {
         }
     }
 
+    internal suspend fun replaceUpdateDownloadState(
+        expected: AppUpdateDownloadSnapshot,
+        replacement: AppUpdateDownloadSnapshot,
+    ): Boolean {
+        var replaced = false
+        dataStore.edit { prefs ->
+            if (decodeAppUpdateSnapshot(prefs[UPDATE_DOWNLOAD_STATE]) == expected) {
+                prefs[UPDATE_DOWNLOAD_STATE] = encodeAppUpdateSnapshot(replacement)
+                replaced = true
+            }
+        }
+        return replaced
+    }
+
     suspend fun saveUpdateDownloadState(snapshot: AppUpdateDownloadSnapshot) {
         dataStore.edit { prefs ->
             val existing = decodeAppUpdateSnapshot(prefs[UPDATE_DOWNLOAD_STATE])
@@ -691,17 +772,6 @@ class SettingsStore(context: Context) {
         }
     }
 
-    /** Сохраняет body релиза вместе с versionTag, не затирая его пустым ответом. */
-    suspend fun saveCachedReleaseMetadata(versionTag: String, releaseUrl: String, releaseNotes: String) {
-        val normalizedVersion = normalizeVersionTag(versionTag)
-        val notes = releaseNotes.trim()
-        if (normalizedVersion.isBlank() || notes.isBlank()) return
-        dataStore.edit { prefs ->
-            prefs[UPDATE_CACHED_RELEASE_NOTES_VERSION] = normalizedVersion
-            prefs[UPDATE_CACHED_RELEASE_NOTES] = notes
-            if (releaseUrl.isNotBlank()) prefs[UPDATE_CACHED_RELEASE_URL] = releaseUrl
-        }
-    }
 
     suspend fun clearUpdateDownloadState() {
         dataStore.edit { prefs ->
@@ -831,10 +901,8 @@ class SettingsStore(context: Context) {
         return true
     }
 
-    suspend fun saveVkHashSource(source: String) {
-        dataStore.edit { prefs ->
-            prefs[VK_HASH_SOURCE] = normalizeVkHashSource(source)
-        }
+    internal suspend fun saveCallSource(source: String) {
+        dataStore.edit { it[VK_HASH_SOURCE] = normalizeVkHashSource(source) }
     }
 
     suspend fun saveGlobalVkHashes(hashes: String) {
@@ -1129,6 +1197,11 @@ class SettingsStore(context: Context) {
     private suspend fun runVersionMigrations() {
         val currentCode = BuildConfig.VERSION_CODE
         dataStore.edit { prefs ->
+            prefs.remove(booleanPreferencesKey("own_turn_enabled"))
+            prefs.remove(stringPreferencesKey("own_turn_config_encrypted"))
+            prefs.remove(stringPreferencesKey("ok_call_pool_encrypted"))
+            prefs.remove(stringPreferencesKey("ok_call_source"))
+            prefs.remove(stringPreferencesKey("ok_server_calls_cache"))
             if (prefs[VK_HASH_SOURCE_SPLIT_MIGRATED] != true) {
                 val legacyHashes = normalizeVkHashes(prefs[VK_HASHES] ?: "")
                 if (legacyHashes.isNotEmpty() && prefs[LOCAL_VK_HASHES].isNullOrBlank()) {

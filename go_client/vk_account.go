@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,52 @@ import (
 )
 
 const accountCredsLifetime = 9 * time.Minute
+const workersPerVKAccount = 4
+const maxVKWorkerAccounts = 4
+
+const workerTurnResultPrefix = "VK_WORKER_TURN_RESULT|"
+
+var workerTurnRequestID atomic.Uint64
+var pendingWorkerTurnRequests sync.Map
+
+func handleWorkerTurnResult(line string) {
+	id, encoded, ok := strings.Cut(line, "|")
+	if !ok {
+		return
+	}
+	request, ok := pendingWorkerTurnRequests.LoadAndDelete(id)
+	if !ok {
+		return
+	}
+	var payload turnCredsPayload
+	if raw, err := base64.StdEncoding.DecodeString(encoded); err == nil {
+		if json.Unmarshal(raw, &payload) != nil {
+			payload = turnCredsPayload{}
+		}
+	}
+	request.(chan turnCredsPayload) <- payload
+}
+
+func requestWorkerTurnCreds(ctx context.Context, link string, groupID int) (string, string, []string, error) {
+	id := strconv.FormatUint(workerTurnRequestID.Add(1), 10)
+	result := make(chan turnCredsPayload, 1)
+	pendingWorkerTurnRequests.Store(id, result)
+	defer pendingWorkerTurnRequests.Delete(id)
+
+	fmt.Printf("VK_WORKER_AUTH_REQUIRED|%s|%d|%s\n", id, groupID, link)
+	wait, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	select {
+	case payload := <-result:
+		urls := turnURLsToAddresses(payload.URLs)
+		if payload.User == "" || payload.Pass == "" || len(urls) == 0 {
+			return "", "", nil, fmt.Errorf("аккаунт группы #%d не получил параметры TURN", groupID)
+		}
+		return payload.User, payload.Pass, urls, nil
+	case <-wait.Done():
+		return "", "", nil, wait.Err()
+	}
+}
 
 type injectedTurnCreds struct {
 	Username  string
@@ -50,7 +97,7 @@ var TurnCredsResultChan = make(chan turnCredsPayload, 1)
 
 func setVkAuthMode(mode string) string {
 	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode != "anonymous" {
+	if mode != "anonymous" && mode != vkAuthModeTeams {
 		mode = "account"
 	}
 	vkAuthModeValue.Store(mode)
@@ -177,11 +224,11 @@ func handleTurnCredsStdinLine(line string) {
 		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", link)
 		return
 	}
-		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
-		normalized := turnURLsToAddresses(payload.URLs)
-		payload.URLs = cloneStringSlice(normalized)
-		drainTurnCredsResult()
-		TurnCredsResultChan <- payload
+	injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
+	normalized := turnURLsToAddresses(payload.URLs)
+	payload.URLs = cloneStringSlice(normalized)
+	drainTurnCredsResult()
+	TurnCredsResultChan <- payload
 	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", link, len(payload.URLs))
 }
 

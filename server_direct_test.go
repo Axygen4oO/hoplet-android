@@ -37,7 +37,15 @@ func TestDirectListenerUnwrapsAuthAndBindsCredential(t *testing.T) {
 		t.Fatalf("derive wrap key: %v", err)
 	}
 	want := []byte("AUTH:direct-test-device|" + password)
-	wire, err := obfsWrapPacket(key, want, NewObfsConfig(), NewObfsState())
+	cfg, err := NewObfsConfig("audio")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := NewObfsState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := obfsWrapPacket(key, want, cfg, state, nil)
 	if err != nil {
 		t.Fatalf("wrap direct auth: %v", err)
 	}

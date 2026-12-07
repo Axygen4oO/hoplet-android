@@ -25,6 +25,8 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -32,7 +34,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.GenericShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import kotlinx.coroutines.launch
 import androidx.compose.material.icons.Icons
@@ -60,7 +63,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
@@ -69,7 +73,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.core.content.ContextCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.getValue
@@ -90,7 +96,10 @@ import com.wdtt.client.ui.DeployTab
 import com.wdtt.client.ui.ExceptionsTab
 import com.wdtt.client.ui.InfoTab
 import com.wdtt.client.ui.NotificationCenterDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.first
 import kotlin.math.PI
@@ -101,18 +110,60 @@ import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
 
+    private var updateInstallJob: Job? = null
+
     override fun onResume() {
         super.onResume()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            packageManager.canRequestPackageInstalls()
-        ) {
-            lifecycleScope.launch {
-                val snapshot = SettingsStore(this@MainActivity).updateDownloadState.first()
-                if (snapshot.phase == AppUpdatePhase.READY_TO_INSTALL &&
-                    snapshot.statusMessage.contains("разрешите установку", ignoreCase = true)
-                ) {
-                    requestInstallDownloadedUpdate(this@MainActivity)
-                }
+        if (!packageManager.canRequestPackageInstalls()) return
+        lifecycleScope.launch {
+            val snapshot = SettingsStore(this@MainActivity).updateDownloadState.first()
+            if (snapshot.canInstall && snapshot.statusMessage == UPDATE_INSTALL_PERMISSION_MESSAGE) {
+                installDownloadedUpdate()
+            }
+        }
+    }
+
+    internal fun installDownloadedUpdate() {
+        if (updateInstallJob?.isActive == true) return
+        updateInstallJob = lifecycleScope.launch {
+            val store = SettingsStore(this@MainActivity)
+            val snapshot = store.updateDownloadState.first()
+            val release = snapshot.toReleaseInfo()
+            if (!snapshot.canInstall || release == null || !isProductionOtaRelease(release)) {
+                return@launch
+            }
+            val apk = appUpdateApkFile(this@MainActivity, snapshot.versionTag)
+            val verification = withContext(Dispatchers.IO) {
+                UpdateApkVerifier(applicationContext).verify(apk, snapshot)
+            }
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                store.updateDownloadState.first() != snapshot
+            ) return@launch
+
+            val result = when (verification) {
+                is UpdateApkVerifier.VerificationResult.Failure -> InstallApkResult.Failed(verification.message)
+                is UpdateApkVerifier.VerificationResult.Success -> installApk(this@MainActivity, apk)
+            }
+            val updated = when (result) {
+                InstallApkResult.Started -> snapshot.copy(
+                    statusMessage = "Открыт системный установщик APK",
+                    lastError = "",
+                )
+                InstallApkResult.PermissionRequired -> snapshot.copy(
+                    statusMessage = UPDATE_INSTALL_PERMISSION_MESSAGE,
+                    lastError = "",
+                )
+                is InstallApkResult.Failed -> snapshot.copy(
+                    phase = AppUpdatePhase.ERROR,
+                    statusMessage = result.message,
+                    lastError = result.message,
+                )
+            }
+            if (store.replaceUpdateDownloadState(snapshot, updated.copy(updatedAt = System.currentTimeMillis())) &&
+                result is InstallApkResult.Failed
+            ) {
+                NotificationManagerCompat.from(this@MainActivity).cancel(APP_UPDATE_NOTIFICATION_ID)
+                Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -164,6 +215,8 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_PUSH_REVISION = "push_revision"
         const val EXTRA_PUSH_TITLE = "push_title"
         const val EXTRA_PUSH_BODY = "push_body"
+        private const val UPDATE_INSTALL_PERMISSION_MESSAGE = "Разрешите установку APK и повторите действие"
+        internal val pendingDownloadedUpdate = mutableStateOf(false)
         var activeActivities = 0
         var isForeground: Boolean
             get() = activeActivities > 0
@@ -189,6 +242,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action == ACTION_OPEN_DOWNLOADED_UPDATE) {
+            intent.action = null
+            pendingDownloadedUpdate.value = true
+            return
+        }
         val handledShortcut = AppShortcuts.dispatchShortcutAction(
             action = intent?.action,
             onAddProfile = { pendingAddProfile.value = true },
@@ -299,6 +357,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkAndRequestBattery() {
+        val prompts = getSharedPreferences("permission_prompts", MODE_PRIVATE)
+        if (prompts.getBoolean("battery_asked", false)) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
             try {
@@ -306,6 +366,7 @@ class MainActivity : ComponentActivity() {
                     data = Uri.parse("package:$packageName")
                 }
                 batteryLauncher.launch(intent)
+                prompts.edit().putBoolean("battery_asked", true).apply()
             } catch (_: Exception) {
                 // Не удалось показать диалог — пропускаем.
             }
@@ -369,9 +430,7 @@ fun MainScreen(
     val updateCheckIntervalHours by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(
         initialValue = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
     )
-    val cachedReleaseNotesVersion by settingsStore.cachedReleaseNotesVersion.collectAsStateWithLifecycle(initialValue = "")
-    val cachedReleaseNotes by settingsStore.cachedReleaseNotes.collectAsStateWithLifecycle(initialValue = "")
-    val cachedReleaseUrl by settingsStore.cachedReleaseUrl.collectAsStateWithLifecycle(initialValue = "")
+    val checkedRelease by settingsStore.checkedAppRelease.collectAsStateWithLifecycle(initialValue = null)
 
     val interfaceRole by settingsStore.interfaceRole.collectAsStateWithLifecycle(initialValue = "admin")
     val isAdminInterface = interfaceRole == "admin"
@@ -381,10 +440,6 @@ fun MainScreen(
         navItems.filter { isAdminInterface || it.id != 1 }
     }
     var updateUiState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
-    // Последний полученный релиз нужен только для отображения подписи в header.
-    // Он сохраняется после postpone, пока приложение живо, и обновляется при
-    // следующей проверке после перезапуска.
-    var latestReleaseForHeader by remember { mutableStateOf<AppReleaseInfo?>(null) }
     var showSupportNotice by remember { mutableStateOf(false) }
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
     val safeBottomInset = with(density) { WindowInsets.safeDrawing.getBottom(density).toDp() }
@@ -493,103 +548,49 @@ fun MainScreen(
         }
     }
 
+    LaunchedEffect(MainActivity.pendingDownloadedUpdate.value) {
+        if (!MainActivity.pendingDownloadedUpdate.value) return@LaunchedEffect
+        val snapshot = settingsStore.updateDownloadState.first()
+        val release = snapshot.toReleaseInfo()?.takeIf(::isProductionOtaRelease)
+        if (snapshot.canInstall && release != null) {
+            selectedTab = 0
+            updateUiState = UpdateUiState.UpdateAvailable(release)
+        }
+        MainActivity.pendingDownloadedUpdate.value = false
+    }
+
     LaunchedEffect(updateCheckIntervalHours) {
         if (updateCheckIntervalHours == UPDATE_CHECK_NEVER) return@LaunchedEffect
-
-        val intervalMillis = updateIntervalHoursToMillis(updateCheckIntervalHours)
-            ?: updateIntervalHoursToMillis(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS)
-            ?: 12L * 60L * 60L * 1000L
-
-        suspend fun runUpdateCheck(reason: String) {
-            updateUiState = UpdateUiState.Checking
-            val outcome = performAppUpdateCheck(currentVersion)
-            val checkedAt = outcome.checkedAt
-            val persistedRelease = if (
-                cachedReleaseNotesVersion.isNotBlank() && cachedReleaseNotes.isNotBlank()
-            ) {
-                AppReleaseInfo(
-                    versionTag = cachedReleaseNotesVersion,
-                    releaseUrl = cachedReleaseUrl.ifBlank {
-                        "https://github.com/Axygen4oO/hoplet-android/releases"
-                    },
-                    source = RemoteVersionSource.Release,
-                    releaseNotes = cachedReleaseNotes,
-                )
-            } else null
-            val stablePersistedRelease = persistedRelease?.takeIf { !it.isPrerelease && !it.isDraft }
-            val release = outcome.release?.let { mergeReleaseInfo(stablePersistedRelease, it) }
-            latestReleaseForHeader = release
-            settingsStore.saveUpdateState(
-                lastCheckAt = checkedAt,
-                latestVersion = release?.versionTag ?: "",
-                error = outcome.errorMessage
-            )
-
-            if (release != null && release.releaseNotes.isNotBlank()) {
-                settingsStore.saveCachedReleaseMetadata(
-                    release.versionTag,
-                    release.releaseUrl,
-                    release.releaseNotes
-                )
-            }
-
-            if (release == null) {
-                // Temporary network/API failures must not erase a previously
-                // discovered release or a verified APK ready for installation.
-                val known = latestReleaseForHeader
-                    ?: settingsStore.updateDownloadState.first().toReleaseInfo()
-                        ?.takeIf(::isProductionOtaRelease)
-                updateUiState = if (known != null || reason != "manual") {
-                    UpdateUiState.Idle
-                } else {
-                    UpdateUiState.Error(
-                        outcome.errorMessage.ifBlank { "Проверьте подключение к интернету." }
-                    )
-                }
-                Log.w(
-                    "WDTT",
-                    "[WARN] Update check: no release info, local=$currentVersion reason=$reason error=${outcome.errorMessage}"
-                )
-                return
-            }
-
-            val hasUpdate = isNewerRelease(currentVersion, BuildConfig.VERSION_CODE.toLong(), release)
-            val postponeVer = settingsStore.updatePostponeVersion.first()
-            val postponeUntil = settingsStore.updatePostponeUntil.first()
-            val isPostponed = postponeVer == release.versionTag && checkedAt < postponeUntil
-            val dialogShownVersion = settingsStore.updateDialogLastShownVersion.first()
-            val lastDialogAction = settingsStore.updateDialogLastAction.first()
-            val dialogAlreadyShown = dialogShownVersion == release.versionTag &&
-                !(lastDialogAction == UPDATE_DIALOG_ACTION_POSTPONED && checkedAt >= postponeUntil)
-            val currentDownload = settingsStore.updateDownloadState.first()
-            val isAlreadyDownloadingSameRelease =
-                currentDownload.matchesVersion(release.versionTag) &&
-                    (currentDownload.phase == AppUpdatePhase.DOWNLOADING ||
-                        currentDownload.phase == AppUpdatePhase.WAITING_FOR_NETWORK ||
-                        currentDownload.phase == AppUpdatePhase.VERIFYING)
-            Log.i(
-                "WDTT",
-                "Update check: local=$currentVersion remote=${release.versionTag} newer=$hasUpdate postponed=$isPostponed active=${currentDownload.phase} reason=$reason"
-            )
-
-            if (hasUpdate && !isPostponed && !isAlreadyDownloadingSameRelease && !dialogAlreadyShown) {
-                settingsStore.saveUpdateDialogShown(release.versionTag, checkedAt)
-                updateUiState = UpdateUiState.UpdateAvailable(release)
-            } else if (updateUiState is UpdateUiState.Checking) {
-                updateUiState = UpdateUiState.Idle
-            }
-        }
-
-        runUpdateCheck("startup")
+        val interval = updateIntervalHoursToMillis(updateCheckIntervalHours)
+            ?: requireNotNull(updateIntervalHoursToMillis(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS))
 
         while (isActive) {
-            val now = System.currentTimeMillis()
-            val lastCheck = settingsStore.updateLastCheckAt.first()
-            val nextCheckAt = lastCheck + intervalMillis
-            val waitMs = (nextCheckAt - now).coerceAtLeast(0L)
-            delay(waitMs)
-            if (isActive) {
-                runUpdateCheck("periodic")
+            val waitMs = settingsStore.nextAutomaticUpdateCheckAt(interval) - System.currentTimeMillis()
+            if (waitMs > 0) delay(waitMs)
+            val outcome = checkAppUpdate(settingsStore, automaticIntervalMs = interval) ?: continue
+            val release = outcome.release ?: continue
+            if (updateUiState != UpdateUiState.Idle ||
+                !isNewerRelease(currentVersion, BuildConfig.VERSION_CODE.toLong(), release)
+            ) continue
+
+            val postponeVersion = settingsStore.updatePostponeVersion.first()
+            val postponeUntil = settingsStore.updatePostponeUntil.first()
+            val wasPostponed = postponeVersion == release.versionTag &&
+                settingsStore.updateDialogLastActionVersion.first() == release.versionTag &&
+                settingsStore.updateDialogLastAction.first() == UPDATE_DIALOG_ACTION_POSTPONED
+            val alreadyShown = settingsStore.updateDialogLastShownVersion.first() == release.versionTag
+            val download = settingsStore.updateDownloadState.first()
+            if ((postponeVersion == release.versionTag && outcome.checkedAt < postponeUntil) ||
+                (alreadyShown && !wasPostponed) ||
+                (download.matchesVersion(release.versionTag) && (download.isActive || download.canInstall))
+            ) continue
+
+            settingsStore.saveUpdateDialogShown(release.versionTag, outcome.checkedAt)
+            if (wasPostponed) {
+                settingsStore.saveUpdateDialogAction(release.versionTag, "", outcome.checkedAt)
+            }
+            if (updateUiState == UpdateUiState.Idle) {
+                updateUiState = UpdateUiState.UpdateAvailable(release)
             }
         }
     }
@@ -646,8 +647,12 @@ fun MainScreen(
                         }
                     }
             ) {
-                androidx.compose.animation.Crossfade(
+                AnimatedContent(
                     targetState = selectedTab,
+                    transitionSpec = {
+                        (fadeIn(tween(220)) + slideInVertically(tween(240)) { it / 55 }) togetherWith
+                            (fadeOut(tween(130)) + slideOutVertically(tween(150)) { -it / 75 })
+                    },
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(bottom = navOverlayReserve),
@@ -656,17 +661,11 @@ fun MainScreen(
                     when (tab) {
                         0 -> SettingsTab(
                             onConnectRequested = { pendingSwitchToLogs = true },
-                            // Header получает подпись только из активного состояния
-                            // UpdateAvailable. В Idle/Checking/Error место под текст
-                            // полностью освобождается, а OTA-логика остаётся прежней.
-                            updateVersionLabel = (updateUiState as? UpdateUiState.UpdateAvailable)
-                                ?.let { available ->
-                                    availableUpdateLabel(
-                                        localVersionName = currentVersion,
-                                        localVersionCode = BuildConfig.VERSION_CODE.toLong(),
-                                        remote = available.release,
-                                    )
-                                },
+                            updateVersionLabel = availableUpdateLabel(
+                                localVersionName = currentVersion,
+                                localVersionCode = BuildConfig.VERSION_CODE.toLong(),
+                                remote = checkedRelease,
+                            ),
 							onNotificationsClick = {
 								initiallyUnreadNotificationIds = notificationState.notifications
 									.filter { it.id !in notificationState.readIds }
@@ -676,55 +675,28 @@ fun MainScreen(
 							},
 							unreadNotificationCount = notificationState.unreadCount,
                             onUpdatesClick = {
-                                scope.launch {
+                                if (updateUiState != UpdateUiState.Checking) {
                                     updateUiState = UpdateUiState.Checking
-                                    val active = settingsStore.updateDownloadState.first().toReleaseInfo()
-                                        ?.takeIf(::isProductionOtaRelease)
-                                    val persisted = if (
-                                        cachedReleaseNotesVersion.isNotBlank() && cachedReleaseNotes.isNotBlank()
-                                    ) {
-                                        AppReleaseInfo(
-                                            versionTag = cachedReleaseNotesVersion,
-                                            releaseUrl = cachedReleaseUrl.ifBlank {
-                                        "https://github.com/Axygen4oO/hoplet-android/releases"
-                                            },
-                                            source = RemoteVersionSource.Release,
-                                            releaseNotes = cachedReleaseNotes,
-                                        )
-                                    } else null
-                                    val stablePersisted = persisted?.takeIf { !it.isPrerelease && !it.isDraft }
-                                    val known = active ?: latestReleaseForHeader
-                                    val outcome = performAppUpdateCheck(currentVersion)
-                                    val checkedRelease = outcome.release
-                                    val newerChecked = checkedRelease?.let {
-                                        isNewerRelease(currentVersion, BuildConfig.VERSION_CODE.toLong(), it)
-                                    } == true
-                                    val fetchedLatest = if (!newerChecked) {
-                                        // Информационный режим всегда показывает последний stable release.
-                                        fetchLatestReleaseInfo(currentVersion, false) ?: checkedRelease ?: known
-                                    } else checkedRelease
-                                    val release = fetchedLatest?.let {
-                                        mergeReleaseInfo(known ?: stablePersisted, it)
-                                    }
-                                    latestReleaseForHeader = release
-                                    settingsStore.saveUpdateState(outcome.checkedAt, release?.versionTag.orEmpty(), outcome.errorMessage)
-                                    if (release != null) {
-                                        if (release.releaseNotes.isNotBlank()) {
-                                            settingsStore.saveCachedReleaseMetadata(
-                                                release.versionTag,
-                                                release.releaseUrl,
-                                                release.releaseNotes
-                                            )
+                                    scope.launch {
+                                        val outcome = requireNotNull(checkAppUpdate(settingsStore))
+                                        if (updateUiState != UpdateUiState.Checking) return@launch
+                                        val active = settingsStore.updateDownloadState.first()
+                                        val fallback = active.toReleaseInfo()?.takeIf(::isProductionOtaRelease)
+                                            ?: settingsStore.checkedAppRelease.first()
+                                        val release = outcome.release ?: fallback?.takeIf {
+                                            active.isActive || active.canInstall ||
+                                                isNewerRelease(currentVersion, BuildConfig.VERSION_CODE.toLong(), it)
                                         }
-                                        val newer = isNewerRelease(currentVersion, BuildConfig.VERSION_CODE.toLong(), release)
-                                        updateUiState = UpdateUiState.UpdateAvailable(
-                                            release = release,
-                                            isInfoOnly = !newer,
-                                        )
-                                    } else {
-                                        updateUiState = UpdateUiState.Error(
-                                            outcome.errorMessage.ifBlank { "Проверьте подключение к интернету." }
-                                        )
+                                        updateUiState = if (release != null) {
+                                            UpdateUiState.UpdateAvailable(
+                                                release = release,
+                                                isInfoOnly = !isNewerRelease(
+                                                    currentVersion, BuildConfig.VERSION_CODE.toLong(), release,
+                                                ),
+                                            )
+                                        } else {
+                                            UpdateUiState.Error(outcome.errorMessage)
+                                        }
                                     }
                                 }
                             }
@@ -913,44 +885,30 @@ private fun ProxyNavigationBar(
     modifier: Modifier = Modifier
 ) {
     val colors = MaterialTheme.colorScheme
-    val isDark = colors.background.luminance() < 0.22f
     val selectedColor = colors.primary
-    val unselectedColor = colors.onSurfaceVariant.copy(alpha = 0.55f)
-    val shellColor = if (isDark) {
-        colors.surface.copy(alpha = 0.78f)
-    } else {
-        lerp(colors.surface, colors.surfaceVariant, 0.48f).copy(alpha = 0.95f)
-    }
-    val shellBorder = if (isDark) {
-        colors.outlineVariant.copy(alpha = 0.42f)
-    } else {
-        colors.outline.copy(alpha = 0.16f)
-    }
-    val indicatorColor = if (isDark) {
-        colors.primaryContainer.copy(alpha = 0.84f)
-    } else {
-        lerp(colors.primaryContainer, colors.surface, 0.18f).copy(alpha = 0.97f)
-    }
-    val indicatorIndex = remember { Animatable(0f) }
+    val unselectedColor = colors.onSurfaceVariant.copy(alpha = 0.86f)
+    val shellColor = colors.surfaceContainer.copy(alpha = 0.96f)
+    val shellBorder = HopletTheme.colors.border
+    val indicatorColor = colors.secondaryContainer.copy(alpha = 0.84f)
+    val indicatorBorder = Brush.linearGradient(
+        listOf(colors.secondary.copy(alpha = 0.42f), colors.primary.copy(alpha = 0.30f))
+    )
     val selectedVisualIndex = navItems.indexOfFirst { it.id == selectedTab }.coerceAtLeast(0)
+    val indicatorIndex = remember { Animatable(selectedVisualIndex.toFloat()) }
     val dragVisualIndex = indicatorIndex.value
-
-    LaunchedEffect(selectedVisualIndex, navItems) {
-        if (dragTargetIndex !in navItems.indices) {
-            indicatorIndex.animateTo(
-                targetValue = selectedVisualIndex.toFloat(),
-                animationSpec = tween(
-                    durationMillis = 720,
-                    easing = CubicBezierEasing(0.2f, 0.9f, 0.24f, 1f)
-                )
-            )
-        }
-    }
 
     LaunchedEffect(selectedVisualIndex, dragTargetIndex, dragProgress, navItems) {
         if (dragTargetIndex in navItems.indices) {
             val target = selectedVisualIndex.toFloat() + (dragTargetIndex - selectedVisualIndex) * dragProgress
             indicatorIndex.snapTo(target)
+        } else {
+            indicatorIndex.animateTo(
+                targetValue = selectedVisualIndex.toFloat(),
+                animationSpec = tween(
+                    durationMillis = 240,
+                    easing = CubicBezierEasing(0.2f, 0.9f, 0.24f, 1f),
+                ),
+            )
         }
     }
 
@@ -969,7 +927,7 @@ private fun ProxyNavigationBar(
             color = shellColor,
             border = BorderStroke(1.dp, shellBorder),
             tonalElevation = 0.dp,
-            shadowElevation = if (isDark) 10.dp else 8.dp,
+            shadowElevation = 6.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Box(
@@ -980,6 +938,7 @@ private fun ProxyNavigationBar(
                 Surface(
                     shape = RoundedCornerShape(22.dp),
                     color = indicatorColor,
+                    border = BorderStroke(1.dp, indicatorBorder),
                     modifier = Modifier
                         .offset { androidx.compose.ui.unit.IntOffset(x = indicatorOffset.roundToPx(), y = 0) }
                         .padding(vertical = 6.dp)
@@ -991,6 +950,7 @@ private fun ProxyNavigationBar(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(horizontal = trackPadding, vertical = 6.dp)
+                        .selectableGroup()
                 ) {
                     navItems.forEachIndexed { index, item ->
                         val emphasis = (1f - abs(index - dragVisualIndex)).coerceIn(0f, 1f)
@@ -1001,15 +961,19 @@ private fun ProxyNavigationBar(
                                 .weight(1f)
                                 .fillMaxHeight()
                                 .clip(RoundedCornerShape(22.dp))
-                                .clickable { onTabSelected(index) },
+                                .selectable(
+                                    selected = index == selectedVisualIndex,
+                                    role = Role.Tab,
+                                    onClick = { onTabSelected(index) },
+                                ),
                             verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Box(contentAlignment = Alignment.TopEnd) {
                                 Icon(
                                     imageVector = if (emphasis > 0.55f) item.selectedIcon else item.unselectedIcon,
-                                    contentDescription = item.label,
-                                    modifier = Modifier.size(22.dp),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(22.dp).scale(0.94f + emphasis * 0.12f),
                                     tint = iconColor
                                 )
                                 if (item.id == 4 && unreadErrors > 0) {
@@ -1030,7 +994,7 @@ private fun ProxyNavigationBar(
                                     letterSpacing = 0.1.sp
                                 ),
                                 fontWeight = if (emphasis > 0.55f) FontWeight.SemiBold else FontWeight.Normal,
-                                color = iconColor.copy(alpha = if (emphasis > 0.4f) 1f else 0.5f),
+                                color = iconColor,
                                 maxLines = 1
                             )
                         }

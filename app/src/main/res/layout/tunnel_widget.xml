@@ -50,7 +50,7 @@
         android:padding="10dp"
         android:background="?android:attr/selectableItemBackgroundBorderless"
         android:src="@android:drawable/ic_media_play"
-        android:tint="#3DDC84"
+        android:tint="@color/notification_accent"
         android:contentDescription="Connect Button" />
 
 </LinearLayout>

@@ -31,7 +31,11 @@ type adminUserHistoryEvent struct {
 func resetAdminUserCardState() {
 	tgState.WaitingUserExtendDays = false
 	tgState.WaitingUserMessage = false
+	tgState.WaitingUserDeviceLimit = false
+	tgState.PendingUserDeviceLimit = false
 	tgState.TargetUserSubscriptionID = ""
+	tgState.WizardDevices = 0
+	tgState.WizardDeviceLimitCurrent = 0
 }
 
 func handleAdminUserCardCallback(
@@ -41,9 +45,14 @@ func handleAdminUserCardCallback(
 	messageID int,
 	wgDev *device.Device,
 ) bool {
+	if handleAdminDeviceLimitCallback(token, adminID, data, messageID) {
+		return true
+	}
+
 	switch {
 	case strings.HasPrefix(data, "usercard_"):
 		subscriptionID := strings.TrimPrefix(data, "usercard_")
+		resetAdminUserCardState()
 		renderAdminUserCard(token, adminID, messageID, true, subscriptionID)
 		return true
 
@@ -96,7 +105,7 @@ func handleAdminUserCardCallback(
 				messageID,
 				"❌ "+err.Error(),
 				cabinetKeyboard(
-					[]map[string]interface{}{cabinetButton("◀️ Назад", "usercard_"+subscriptionID)},
+					[]map[string]interface{}{cabinetButton("◀️ Назад", telegramSensitiveCallback("usercard_"+subscriptionID))},
 				),
 			)
 			return true
@@ -105,8 +114,13 @@ func handleAdminUserCardCallback(
 		renderAdminUserCard(token, adminID, messageID, true, subscriptionID)
 		return true
 
-	case strings.HasPrefix(data, "user_block_"):
-		subscriptionID := strings.TrimPrefix(data, "user_block_")
+	case strings.HasPrefix(data, "user_confirm_block_"):
+		subscriptionID := strings.TrimPrefix(data, "user_confirm_block_")
+		renderAdminConfirmAction(token, adminID, messageID, "⚠️ *Заблокировать подписку?*\n\nПользователь и его устройства потеряют доступ.", telegramSensitiveCallback("user_do_block_"+subscriptionID), telegramSensitiveCallback("usercard_"+subscriptionID))
+		return true
+
+	case strings.HasPrefix(data, "user_do_block_"):
+		subscriptionID := strings.TrimPrefix(data, "user_do_block_")
 		if err := adminSetSubscriptionActiveByID(subscriptionID, false, wgDev); err != nil {
 			editTelegram(
 				token,
@@ -114,7 +128,7 @@ func handleAdminUserCardCallback(
 				messageID,
 				"❌ "+err.Error(),
 				cabinetKeyboard(
-					[]map[string]interface{}{cabinetButton("◀️ Назад", "usercard_"+subscriptionID)},
+					[]map[string]interface{}{cabinetButton("◀️ Назад", telegramSensitiveCallback("usercard_"+subscriptionID))},
 				),
 			)
 			return true
@@ -132,7 +146,7 @@ func handleAdminUserCardCallback(
 				messageID,
 				"❌ "+err.Error(),
 				cabinetKeyboard(
-					[]map[string]interface{}{cabinetButton("◀️ Назад", "usercard_"+subscriptionID)},
+					[]map[string]interface{}{cabinetButton("◀️ Назад", telegramSensitiveCallback("usercard_"+subscriptionID))},
 				),
 			)
 			return true
@@ -161,8 +175,8 @@ func handleAdminUserCardCallback(
 			adminID,
 			messageID,
 			"🔐 *Сброс пароля*\n\nБудет создан новый временный пароль для пользователя.",
-			"user_do_resetpass_"+subscriptionID,
-			"usercard_"+subscriptionID,
+			telegramSensitiveCallback("user_do_resetpass_"+subscriptionID),
+			telegramSensitiveCallback("usercard_"+subscriptionID),
 		)
 		return true
 
@@ -176,7 +190,7 @@ func handleAdminUserCardCallback(
 				messageID,
 				"❌ "+err.Error(),
 				cabinetKeyboard(
-					[]map[string]interface{}{cabinetButton("◀️ Назад", "usercard_"+subscriptionID)},
+					[]map[string]interface{}{cabinetButton("◀️ Назад", telegramSensitiveCallback("usercard_"+subscriptionID))},
 				),
 			)
 			return true
@@ -188,8 +202,8 @@ func handleAdminUserCardCallback(
 			messageID,
 			fmt.Sprintf("✅ Пароль пользователя сброшен.\n\nНовый временный пароль:\n`%s`", password),
 			cabinetKeyboard(
-				[]map[string]interface{}{cabinetButton("👤 Вернуться в карточку", "usercard_"+subscriptionID)},
-				[]map[string]interface{}{cabinetButton("◀️ К подписке", "viewpass_"+subscriptionID)},
+				[]map[string]interface{}{cabinetButton("👤 Вернуться в карточку", telegramSensitiveCallback("usercard_"+subscriptionID))},
+				[]map[string]interface{}{cabinetButton("◀️ К подписке", telegramSensitiveCallback("viewpass_"+subscriptionID))},
 			),
 		)
 		return true
@@ -201,8 +215,8 @@ func handleAdminUserCardCallback(
 			adminID,
 			messageID,
 			"🔌 *Отвязка Telegram*\n\nTelegram ID и авторизация в боте будут очищены.",
-			"user_do_unlinktg_"+subscriptionID,
-			"usercard_"+subscriptionID,
+			telegramSensitiveCallback("user_do_unlinktg_"+subscriptionID),
+			telegramSensitiveCallback("usercard_"+subscriptionID),
 		)
 		return true
 
@@ -215,7 +229,7 @@ func handleAdminUserCardCallback(
 				messageID,
 				"❌ "+err.Error(),
 				cabinetKeyboard(
-					[]map[string]interface{}{cabinetButton("◀️ Назад", "usercard_"+subscriptionID)},
+					[]map[string]interface{}{cabinetButton("◀️ Назад", telegramSensitiveCallback("usercard_"+subscriptionID))},
 				),
 			)
 			return true
@@ -231,8 +245,8 @@ func handleAdminUserCardCallback(
 			adminID,
 			messageID,
 			"🗑 *Удаление аккаунта*\n\nБудут удалены пользователь, его подписка, заказы и привязанные устройства.",
-			"user_do_delete_"+subscriptionID,
-			"usercard_"+subscriptionID,
+			telegramSensitiveCallback("user_do_delete_"+subscriptionID),
+			telegramSensitiveCallback("usercard_"+subscriptionID),
 		)
 		return true
 
@@ -246,7 +260,7 @@ func handleAdminUserCardCallback(
 				messageID,
 				"❌ "+err.Error(),
 				cabinetKeyboard(
-					[]map[string]interface{}{cabinetButton("◀️ Назад", "usercard_"+subscriptionID)},
+					[]map[string]interface{}{cabinetButton("◀️ Назад", telegramSensitiveCallback("usercard_"+subscriptionID))},
 				),
 			)
 			return true
@@ -281,7 +295,7 @@ func renderAdminUserCard(
 	}
 
 	text := buildAdminUserCardText(snapshot)
-	keyboard := buildAdminUserCardKeyboard(snapshot.SubscriptionID)
+	keyboard := buildAdminUserCardKeyboard(snapshot.SubscriptionID, snapshot.User != nil)
 
 	if edit {
 		editTelegram(
@@ -342,8 +356,8 @@ func renderAdminUserHistory(
 		messageID,
 		builder.String(),
 		cabinetKeyboard(
-			[]map[string]interface{}{cabinetButton("👤 Вернуться в карточку", "usercard_"+subscriptionID)},
-			[]map[string]interface{}{cabinetButton("◀️ К подписке", "viewpass_"+subscriptionID)},
+			[]map[string]interface{}{cabinetButton("👤 Вернуться в карточку", telegramSensitiveCallback("usercard_"+subscriptionID))},
+			[]map[string]interface{}{cabinetButton("◀️ К подписке", telegramSensitiveCallback("viewpass_"+subscriptionID))},
 		),
 	)
 }
@@ -364,10 +378,10 @@ func renderAdminPlanPicker(token string, adminID int64, messageID int, subscript
 			adminTelegramMarkdownEscape(adminUserPlanLabel(snapshot.User)),
 		),
 		cabinetKeyboard(
-			cabinetPlanSelectionKeyboard(
-				"user_plan_set_"+subscriptionID+"_",
-				"usercard_"+subscriptionID,
-			)...,
+			[]map[string]interface{}{cabinetButton("Неделя", telegramSensitiveCallback("user_plan_set_"+subscriptionID+"_week"))},
+			[]map[string]interface{}{cabinetButton("Месяц", telegramSensitiveCallback("user_plan_set_"+subscriptionID+"_month"))},
+			[]map[string]interface{}{cabinetButton("3 месяца", telegramSensitiveCallback("user_plan_set_"+subscriptionID+"_3months"))},
+			[]map[string]interface{}{cabinetButton("◀️ Назад", telegramSensitiveCallback("usercard_"+subscriptionID))},
 		),
 	)
 }
@@ -403,7 +417,7 @@ func renderAdminUserCardError(
 	message string,
 ) {
 	keyboard := cabinetKeyboard(
-		[]map[string]interface{}{cabinetButton("◀️ К подписке", "viewpass_"+subscriptionID)},
+		[]map[string]interface{}{cabinetButton("◀️ К подписке", telegramSensitiveCallback("viewpass_"+subscriptionID))},
 		[]map[string]interface{}{cabinetButton("◀️ К списку", "subs_list")},
 	)
 
@@ -424,10 +438,7 @@ func loadAdminUserCardSnapshot(subscriptionID string) (*adminUserCardSnapshot, e
 	if entry == nil {
 		return nil, fmt.Errorf("подписка не найдена")
 	}
-	user, ok := findUserBySubscriptionID(subscriptionID)
-	if !ok || user == nil {
-		return nil, fmt.Errorf("пользователь для подписки не найден")
-	}
+	user, _ := findUserBySubscriptionID(subscriptionID)
 
 	snapshot := &adminUserCardSnapshot{
 		SubscriptionID: subscriptionID,
@@ -441,21 +452,25 @@ func loadAdminUserCardSnapshot(subscriptionID string) (*adminUserCardSnapshot, e
 		}
 	}
 
-	for _, order := range db.Orders {
-		if order == nil {
-			continue
-		}
-		if normalizeUserEmail(order.Email) == snapshot.User.Email {
-			snapshot.Orders = append(snapshot.Orders, cloneOrder(order))
+	if snapshot.User != nil && strings.TrimSpace(snapshot.User.Email) != "" {
+		for _, order := range db.Orders {
+			if order == nil {
+				continue
+			}
+			if normalizeUserEmail(order.Email) == normalizeUserEmail(snapshot.User.Email) {
+				snapshot.Orders = append(snapshot.Orders, cloneOrder(order))
+			}
 		}
 	}
 
-	for _, ticket := range db.SupportTickets {
-		if ticket == nil {
-			continue
-		}
-		if adminSupportTicketMatchesUser(ticket, snapshot.User) {
-			snapshot.Tickets = append(snapshot.Tickets, cloneSupportTicket(ticket))
+	if snapshot.User != nil {
+		for _, ticket := range db.SupportTickets {
+			if ticket == nil {
+				continue
+			}
+			if adminSupportTicketMatchesUser(ticket, snapshot.User) {
+				snapshot.Tickets = append(snapshot.Tickets, cloneSupportTicket(ticket))
+			}
 		}
 	}
 
@@ -481,20 +496,31 @@ func loadAdminUserCardSnapshot(subscriptionID string) (*adminUserCardSnapshot, e
 func buildAdminUserCardText(snapshot *adminUserCardSnapshot) string {
 	deviceCount := cabinetBoundDeviceCount(snapshot.Entry)
 	deviceLimit := adminUserDeviceLimit(snapshot.User, snapshot.Entry)
+	email := ""
+	telegramID := int64(0)
+	createdAt := int64(0)
+	if snapshot.User != nil {
+		email = snapshot.User.Email
+		telegramID = snapshot.User.TelegramID
+		createdAt = snapshot.User.CreatedAt
+	}
 
 	var builder strings.Builder
 	builder.WriteString("👤 *Карточка пользователя*\n\n")
+	builder.WriteString("👤 Название: ")
+	builder.WriteString(adminTelegramMarkdownEscape(passwordEntryLabel(snapshot.Entry, snapshot.SubscriptionID, 0)))
+	builder.WriteString("\n")
 	builder.WriteString("📧 Email: ")
-	builder.WriteString(adminTelegramMarkdownEscape(adminUserValue(snapshot.User.Email)))
+	builder.WriteString(adminTelegramMarkdownEscape(adminUserEmailLabel(email)))
 	builder.WriteString("\n")
 	builder.WriteString("🆔 Telegram ID: ")
-	builder.WriteString(adminTelegramMarkdownEscape(adminUserTelegramIDLabel(snapshot.User.TelegramID)))
+	builder.WriteString(adminTelegramMarkdownEscape(adminUserTelegramIDLabel(telegramID)))
 	builder.WriteString("\n")
 	builder.WriteString("👤 Username Telegram: ")
 	builder.WriteString(adminTelegramMarkdownEscape(adminUserUsernameLabel(snapshot.TelegramUsername)))
 	builder.WriteString("\n")
 	builder.WriteString("📡 Статус подписки: ")
-	builder.WriteString(adminTelegramMarkdownEscape(cabinetSubscriptionStatusLabel(snapshot.User, snapshot.Entry)))
+	builder.WriteString(adminTelegramMarkdownEscape(adminUserSubscriptionStatusLabel(snapshot.User, snapshot.Entry)))
 	builder.WriteString("\n")
 	builder.WriteString("💳 Тариф: ")
 	builder.WriteString(adminTelegramMarkdownEscape(adminUserPlanLabel(snapshot.User)))
@@ -503,7 +529,7 @@ func buildAdminUserCardText(snapshot *adminUserCardSnapshot) string {
 	builder.WriteString(adminTelegramMarkdownEscape(adminUserSubscriptionExpiryLabel(snapshot.User, snapshot.Entry)))
 	builder.WriteString("\n")
 	builder.WriteString("🗓 Дата регистрации: ")
-	builder.WriteString(adminTelegramMarkdownEscape(adminUserCardDateLabel(snapshot.User.CreatedAt)))
+	builder.WriteString(adminTelegramMarkdownEscape(adminUserCardDateLabel(createdAt)))
 	builder.WriteString("\n")
 	builder.WriteString("🔐 Последний вход: ")
 	builder.WriteString(adminTelegramMarkdownEscape(adminUserLastLoginLabel()))
@@ -532,19 +558,27 @@ func buildAdminUserCardText(snapshot *adminUserCardSnapshot) string {
 	return builder.String()
 }
 
-func buildAdminUserCardKeyboard(subscriptionID string) [][]map[string]interface{} {
-	return [][]map[string]interface{}{
-		{cabinetButton("📅 Продлить подписку", "user_extend_"+subscriptionID)},
-		{cabinetButton("💳 Изменить тариф", "user_plan_"+subscriptionID)},
-		{cabinetButton("⛔ Заблокировать", "user_block_"+subscriptionID)},
-		{cabinetButton("✅ Разблокировать", "user_unblock_"+subscriptionID)},
-		{cabinetButton("🔐 Сбросить пароль", "user_confirm_resetpass_"+subscriptionID)},
-		{cabinetButton("🔌 Отвязать Telegram", "user_confirm_unlinktg_"+subscriptionID)},
-		{cabinetButton("🗑 Удалить аккаунт", "user_confirm_delete_"+subscriptionID)},
-		{cabinetButton("💬 Отправить личное сообщение", "user_message_"+subscriptionID)},
-		{cabinetButton("🕘 Просмотреть историю действий", "user_history_"+subscriptionID)},
-		{cabinetButton("◀️ К подписке", "viewpass_"+subscriptionID)},
+func buildAdminUserCardKeyboard(subscriptionID string, hasUser bool) [][]map[string]interface{} {
+	keyboard := [][]map[string]interface{}{
+		{cabinetButton("📅 Продлить подписку", telegramSensitiveCallback("user_extend_"+subscriptionID))},
+		{cabinetButton("⛔ Заблокировать", telegramSensitiveCallback("user_confirm_block_"+subscriptionID))},
+		{cabinetButton("✅ Разблокировать", telegramSensitiveCallback("user_unblock_"+subscriptionID))},
+		{adminDeviceLimitButton(subscriptionID)},
 	}
+	if hasUser {
+		keyboard = append(keyboard,
+			[]map[string]interface{}{cabinetButton("💳 Изменить тариф", telegramSensitiveCallback("user_plan_"+subscriptionID))},
+			[]map[string]interface{}{cabinetButton("🔐 Сбросить пароль", telegramSensitiveCallback("user_confirm_resetpass_"+subscriptionID))},
+			[]map[string]interface{}{cabinetButton("🔌 Отвязать Telegram", telegramSensitiveCallback("user_confirm_unlinktg_"+subscriptionID))},
+			[]map[string]interface{}{cabinetButton("🗑 Удалить аккаунт", telegramSensitiveCallback("user_confirm_delete_"+subscriptionID))},
+			[]map[string]interface{}{cabinetButton("💬 Отправить личное сообщение", telegramSensitiveCallback("user_message_"+subscriptionID))},
+		)
+	}
+	keyboard = append(keyboard,
+		[]map[string]interface{}{cabinetButton("🕘 Просмотреть историю действий", telegramSensitiveCallback("user_history_"+subscriptionID))},
+		[]map[string]interface{}{cabinetButton("◀️ К подписке", telegramSensitiveCallback("viewpass_"+subscriptionID))},
+	)
+	return keyboard
 }
 
 func buildAdminUserHistoryEvents(snapshot *adminUserCardSnapshot) []adminUserHistoryEvent {
@@ -760,11 +794,24 @@ func adminExtendUserSubscriptionByID(subscriptionID string, days int64) error {
 	defer dbMutex.Unlock()
 
 	user, ok := findUserBySubscriptionID(subscriptionID)
-	if !ok || user == nil {
-		return fmt.Errorf("пользователь не найден")
+	if ok && user != nil {
+		return extendSubscription(user, days)
 	}
 
-	return extendSubscription(user, days)
+	entry := db.Passwords[subscriptionID]
+	if entry == nil {
+		return fmt.Errorf("подписка не найдена")
+	}
+	previous := snapshotSubscriptionState(entry)
+	base := time.Now()
+	if entry.ExpiresAt > base.Unix() {
+		base = time.Unix(entry.ExpiresAt, 0)
+	}
+	entry.ExpiresAt = base.AddDate(0, 0, int(days)).Unix()
+	entry.IsDeactivated = false
+	recordSubscriptionTransitionLocked(subscriptionID, previous, snapshotSubscriptionState(entry), time.Now())
+	saveDBLocked()
+	return nil
 }
 
 func adminChangeUserPlanBySubscriptionID(subscriptionID string, plan string) error {
@@ -929,6 +976,30 @@ func adminUserValue(value string) string {
 		return adminUserCardNoData
 	}
 	return value
+}
+
+func adminUserEmailLabel(email string) string {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return "—"
+	}
+	return email
+}
+
+func adminUserSubscriptionStatusLabel(user *UserAccount, entry *PasswordEntry) string {
+	if entry == nil {
+		return adminUserCardNoData
+	}
+	if entry.IsDeactivated || user != nil && strings.EqualFold(strings.TrimSpace(user.SubscriptionStatus), "blocked") {
+		return "Заблокирована"
+	}
+	if isPasswordExpired(entry) {
+		return "Истекла"
+	}
+	if user == nil || strings.TrimSpace(user.SubscriptionStatus) == "" || strings.EqualFold(strings.TrimSpace(user.SubscriptionStatus), "active") {
+		return "Активна"
+	}
+	return "Неактивна"
 }
 
 func adminUserLastLoginLabel() string {

@@ -6,8 +6,15 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -19,233 +26,166 @@ class TunnelNetworkMonitor(
     private val restartTransport: (String, String?, Long) -> Unit,
     private val stopTunnel: () -> Unit,
 ) {
-    private val appContext = context.applicationContext
-    private val connectivityManager =
-        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
+    private val settings = SettingsStore(context.applicationContext)
+    private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val networks = mutableMapOf<Network, ObservedNetwork>()
+    private val state = UnderlyingNetworkState()
+    private var defaultNetwork: Network? = null
+    private var pendingPath: UnderlyingPath? = null
+    private var evaluation: Job? = null
+    private var started = false
 
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastNetworkChangeTime = 0L
-    private val activeNetworks = mutableSetOf<Network>()
-    private val networkFingerprints = mutableMapOf<Network, String>()
-    private var lastUnderlyingFingerprint = ""
-    private var lastUnderlyingSummary = ""
-    private var wasOnWifi = false
+    val isTunnelPaused: Boolean get() = state.paused
 
-    var isTunnelPaused: Boolean = false
-        private set
-
-    fun start() {
-        if (networkCallback != null) return
-
-        activeNetworks.clear()
-        networkFingerprints.clear()
-        lastUnderlyingFingerprint = ""
-        lastUnderlyingSummary = ""
-        isTunnelPaused = false
-
-        networkCallback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                super.onAvailable(network)
-                val wasEmpty = activeNetworks.isEmpty()
-                activeNetworks.add(network)
-                rememberNetworkFingerprint(network)
-
-                if (wasEmpty) {
-                    if (isTunnelPaused && TunnelManager.enabled.value) {
-                        isTunnelPaused = false
-                        Log.d("TunnelNetworkMonitor", "Сеть появилась, возобновляем туннель")
-                        updateNotification("Автовосстановление TUN...")
-                        resumeTunnel(
-                            "сеть вернулась после обрыва",
-                            activeNetworkSummary(),
-                            1_500L,
-                        )
-                    } else {
-                        noteUnderlyingNetworkChange()
-                    }
-                } else {
-                    noteUnderlyingNetworkChange()
-                }
-            }
-
-            override fun onLost(network: Network) {
-                super.onLost(network)
-                activeNetworks.remove(network)
-                networkFingerprints.remove(network)
-
-                if (
-                    activeNetworks.isEmpty() &&
-                    shouldPauseTunnelOnNetworkLoss() &&
-                    !isTunnelPaused
-                ) {
-                    isTunnelPaused = true
-                    lastUnderlyingFingerprint = ""
-                    lastUnderlyingSummary = ""
-                    Log.d("TunnelNetworkMonitor", "Сеть потеряна, приостанавливаем туннель")
-                    pauseTunnel()
-                    updateNotification("Ожидание сети для TUN...")
-                } else {
-                    noteUnderlyingNetworkChange()
-                }
-            }
-
-            override fun onCapabilitiesChanged(
-                network: Network,
-                networkCapabilities: NetworkCapabilities,
-            ) {
-                super.onCapabilitiesChanged(network, networkCapabilities)
-                if (network !in activeNetworks) return
-                val previousFingerprint = networkFingerprints[network]
-                val nextFingerprint = rememberNetworkFingerprint(network)
-                if (previousFingerprint != null && previousFingerprint != nextFingerprint) {
-                    noteUnderlyingNetworkChange()
-                }
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                super.onLinkPropertiesChanged(network, linkProperties)
-                if (network !in activeNetworks) return
-                noteUnderlyingNetworkChange()
-            }
+    private val underlyingCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (started) networks.putIfAbsent(network, ObservedNetwork())
         }
 
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            networks[network]?.capabilities = capabilities
+            scheduleEvaluation()
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            networks[network]?.properties = properties
+            scheduleEvaluation()
+        }
+
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+            networks[network]?.blocked = blocked
+            scheduleEvaluation()
+        }
+
+        override fun onLost(network: Network) {
+            networks.remove(network)
+            scheduleEvaluation()
+        }
+    }
+
+    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            defaultNetwork = network
+            scheduleEvaluation()
+        }
+
+        override fun onLost(network: Network) {
+            if (defaultNetwork == network) defaultNetwork = null
+            scheduleEvaluation()
+        }
+    }
+
+    fun start() {
+        if (started) return
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
 
-        connectivityManager.registerNetworkCallback(request, requireNotNull(networkCallback))
-        wasOnWifi = isUnderlyingWifiActive()
+        connectivityManager.registerNetworkCallback(request, underlyingCallback, handler)
+        started = true
+        runCatching { connectivityManager.registerDefaultNetworkCallback(defaultCallback, handler) }
+            .onFailure { Log.w(TAG, "Не удалось отследить сеть по умолчанию", it) }
+    }
+
+    fun onTunnelStarted() {
+        handler.post { scheduleEvaluation(force = true) }
     }
 
     fun stop() {
-        networkCallback?.let { callback ->
-            runCatching { connectivityManager.unregisterNetworkCallback(callback) }
-                .onFailure {
-                    Log.w(
-                        "TunnelNetworkMonitor",
-                        "Не удалось снять network callback: ${it.message}",
-                    )
-                }
-        }
-        networkCallback = null
-        activeNetworks.clear()
-        networkFingerprints.clear()
-        lastUnderlyingFingerprint = ""
-        lastUnderlyingSummary = ""
-        isTunnelPaused = false
-        wasOnWifi = false
+        if (!started) return
+        started = false
+        scope.cancel()
+        networks.clear()
+        connectivityManager.unregisterNetworkCallback(underlyingCallback)
+        runCatching { connectivityManager.unregisterNetworkCallback(defaultCallback) }
     }
 
-    private fun shouldPauseTunnelOnNetworkLoss(): Boolean {
-        return TunnelManager.enabled.value &&
-            (TunnelManager.running.value || TunnelManager.isConnecting.value)
-    }
+    private fun scheduleEvaluation(force: Boolean = false) {
+        if (!started) return
+        val next = selectUnderlyingPath(
+            networks.mapNotNull { (network, observed) -> observed.candidate(network.networkHandle) },
+            defaultNetwork?.networkHandle,
+            state.current,
+        )
+        if (!force && evaluation?.isActive == true && pendingPath == next) return
 
-    private fun isUnderlyingWifiActive(): Boolean {
-        return activeNetworks.any { network ->
-            val caps = connectivityManager.getNetworkCapabilities(network) ?: return@any false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        evaluation?.cancel()
+        pendingPath = next
+        if (!force && state.current == next) return
+        evaluation = scope.launch {
+            if (TunnelManager.enabled.value) delay(NETWORK_SETTLE_MS)
+            applyNetwork(next)
         }
     }
 
-    private fun networkCapabilityFingerprint(caps: NetworkCapabilities): String {
-        val transports = buildList {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("wifi")
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("cell")
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("eth")
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("vpn")
-        }.joinToString("+")
-        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        val internet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        return "$transports|validated=$validated|internet=$internet"
-    }
-
-    private fun activeNetworkSummary(): String {
-        val transports = activeNetworks.mapNotNull { network ->
-            val caps = connectivityManager.getNetworkCapabilities(network) ?: return@mapNotNull null
-            when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "мобильная сеть"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-                else -> "другая сеть"
+    private suspend fun applyNetwork(next: UnderlyingPath?) {
+        val previousLabel = state.current?.transport?.label
+        val nextLabel = next?.transport?.label
+        val details = if (previousLabel != null && previousLabel != nextLabel) {
+            "$previousLabel → $nextLabel"
+        } else {
+            nextLabel
+        }
+        val stopOnWifi = next?.transport == UnderlyingTransport.WIFI && settings.stopOnWifi.first()
+        when (state.apply(next, TunnelManager.enabled.value, stopOnWifi)) {
+            UnderlyingNetworkState.Action.NONE -> Unit
+            UnderlyingNetworkState.Action.PAUSE -> {
+                Log.i(TAG, "Сеть потеряна, приостанавливаем туннель")
+                pauseTunnel()
+                updateNotification("Ожидание сети для TUN...")
             }
-        }.distinct()
-        return transports.joinToString(", ").ifEmpty { "тип сети не определён" }
-    }
-
-    private fun rememberNetworkFingerprint(network: Network): String {
-        val caps = connectivityManager.getNetworkCapabilities(network) ?: return ""
-        return networkCapabilityFingerprint(caps).also { fingerprint ->
-            networkFingerprints[network] = fingerprint
-        }
-    }
-
-    private fun activeUnderlyingFingerprint(): String {
-        return activeNetworks.mapNotNull { network ->
-            networkFingerprints[network]?.let { fingerprint -> "$network:$fingerprint" }
-        }.sorted().joinToString("|")
-    }
-
-    private fun noteUnderlyingNetworkChange() {
-        val fingerprint = activeUnderlyingFingerprint()
-        val summary = activeNetworkSummary()
-        if (fingerprint.isEmpty()) return
-        if (lastUnderlyingFingerprint.isEmpty()) {
-            lastUnderlyingFingerprint = fingerprint
-            lastUnderlyingSummary = summary
-            return
-        }
-        if (fingerprint == lastUnderlyingFingerprint) return
-        val previousSummary = lastUnderlyingSummary
-        lastUnderlyingFingerprint = fingerprint
-        lastUnderlyingSummary = summary
-        handleNetworkChange(previousSummary, summary)
-    }
-
-    private fun handleNetworkChange(previousSummary: String, currentSummary: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastNetworkChangeTime < 3_000) return
-        lastNetworkChangeTime = now
-
-        val nowOnWifi = isUnderlyingWifiActive()
-        val transitionedToWifi = nowOnWifi && !wasOnWifi
-        wasOnWifi = nowOnWifi
-        val details = formatNetworkTransition(previousSummary, currentSummary)
-
-        if (transitionedToWifi && TunnelManager.enabled.value && !isTunnelPaused) {
-            TunnelManager.scope.launch {
-                val stopOnWifi = SettingsStore(appContext).stopOnWifi.first()
-                if (stopOnWifi) {
-                    Log.d(
-                        "TunnelNetworkMonitor",
-                        "Подключились к Wi-Fi, отключаем туннель по настройке",
-                    )
-                    launch(Dispatchers.Main) { stopTunnel() }
-                    return@launch
-                }
-                restartTransportIfRunning("подключились к Wi-Fi", details)
+            UnderlyingNetworkState.Action.RESUME -> {
+                Log.i(TAG, "Сеть вернулась, возобновляем туннель ($details)")
+                updateNotification("Автовосстановление TUN...")
+                resumeTunnel("сеть вернулась после обрыва", details, 0L)
             }
-            return
+            UnderlyingNetworkState.Action.RESTART -> {
+                Log.i(TAG, "Изменилась сеть туннеля ($details)")
+                updateNotification("Автовосстановление TUN...")
+                restartTransport("изменилась активная сеть", details, 0L)
+            }
+            UnderlyingNetworkState.Action.STOP_ON_WIFI -> {
+                Log.i(TAG, "Подключились к Wi-Fi, отключаем туннель по настройке")
+                stopTunnel()
+            }
         }
-
-        restartTransportIfRunning("изменилась активная сеть", details)
     }
 
-    private fun formatNetworkTransition(previousSummary: String, currentSummary: String): String {
-        val previous = previousSummary.ifBlank { "предыдущая сеть" }
-        val current = currentSummary.ifBlank { "новая сеть" }
-        if (previous == current) return current
-        return "$previous -> $current"
+    private class ObservedNetwork {
+        var capabilities: NetworkCapabilities? = null
+        var properties: LinkProperties? = null
+        var blocked: Boolean = false
+
+        fun candidate(networkId: Long): UnderlyingCandidate? {
+            val caps = capabilities ?: return null
+            val link = properties ?: return null
+            if (blocked || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            ) return null
+            val routes = link.routes.filter { it.isDefaultRoute }
+            if (routes.isEmpty() || link.linkAddresses.isEmpty()) return null
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> UnderlyingTransport.ETHERNET
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> UnderlyingTransport.WIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> UnderlyingTransport.CELLULAR
+                else -> UnderlyingTransport.OTHER
+            }
+            val fingerprint = listOf(link.interfaceName.orEmpty()) +
+                link.linkAddresses.map { it.toString() }.sorted() +
+                routes.map { it.toString() }.sorted() +
+                link.dnsServers.mapNotNull { it.hostAddress }
+            return UnderlyingCandidate(
+                UnderlyingPath(networkId, transport, fingerprint),
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            )
+        }
     }
 
-    private fun restartTransportIfRunning(reason: String, details: String) {
-        if (TunnelManager.enabled.value && TunnelManager.running.value && !isTunnelPaused) {
-            Log.d("TunnelNetworkMonitor", "Сеть изменилась, переподключаем транспорт")
-            updateNotification("Автовосстановление TUN...")
-            restartTransport(reason, details, 1_500L)
-        }
+    private companion object {
+        const val TAG = "TunnelNetworkMonitor"
+        const val NETWORK_SETTLE_MS = 1_500L
     }
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -67,16 +68,26 @@ func selectSessionTransportPath(tp *TurnParams) sessionTransportPath {
 // Используется только когда tp.NoDTLS=true И useWrap=true (иначе тут вообще
 // нет шифрования — тогда обязателен DTLS, см. ветку ниже).
 type obfsDirectConn struct {
-	relay      net.PacketConn
-	peer       net.Addr
-	wrapKey    []byte
-	cfg        *ObfsConfig
-	writeState *ObfsState
-	replay     replayWindow
+	relay       net.PacketConn
+	peer        net.Addr
+	wrapKey     []byte
+	cfg         *ObfsConfig
+	writeState  *ObfsState
+	replay      replayWindow
+	readMu      sync.Mutex
+	readBuffer  []byte
+	writeMu     sync.Mutex
+	writeBuffer []byte
 }
 
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
-	wire := make([]byte, len(b)+80) // RTP-заголовок(12) + AEAD tag + padding
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	needed := len(b) + 128
+	if cap(c.readBuffer) < needed {
+		c.readBuffer = make([]byte, needed)
+	}
+	wire := c.readBuffer[:needed]
 	for {
 		n, _, err := c.relay.ReadFrom(wire)
 		if err != nil {
@@ -89,18 +100,22 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 		if unwrapErr != nil {
 			continue
 		}
-		if !c.replay.accept(wire[:n]) {
+		if !c.replay.Accept(c.wrapKey, wire[:n]) {
 			continue
 		}
+		negotiateRTP(c.writeState, c.wrapKey, c.cfg, wire[:n])
 		return m, nil
 	}
 }
 
 func (c *obfsDirectConn) Write(b []byte) (int, error) {
-	wrapped, err := obfsWrapPacket(c.wrapKey, b, c.cfg, c.writeState)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	wrapped, err := obfsWrapPacketInto(c.wrapKey, b, c.cfg, c.writeState, c.writeBuffer)
 	if err != nil {
 		return 0, err
 	}
+	c.writeBuffer = wrapped[:0]
 	if _, err := c.relay.WriteTo(wrapped, c.peer); err != nil {
 		return 0, err
 	}
@@ -290,19 +305,27 @@ func RunSession(
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer sessCancel()
 
+	startedAt := time.Now()
+	var lastRelayWrite atomic.Int64
+	recentlySent := func() bool {
+		return time.Since(startedAt)-time.Duration(lastRelayWrite.Load()) < keepaliveInterval/2
+	}
+
 	// Keepalive goroutine (TURN binding request)
 	var sessionWg sync.WaitGroup
 	sessionWg.Add(1)
 	go func() {
 		defer sessionWg.Done()
-		t := time.NewTicker(10 * time.Second)
+		t := time.NewTicker(keepaliveInterval)
 		defer t.Stop()
 		for {
 			select {
 			case <-sessCtx.Done():
 				return
 			case <-t.C:
-				tc.SendBindingRequest()
+				if !recentlySent() {
+					_, _ = tc.SendBindingRequest()
+				}
 			}
 		}
 	}()
@@ -314,8 +337,10 @@ func RunSession(
 
 	if useWrap && (tp.NoTLS || tp.RawMode) {
 		// ─── Прямой режим: RTP-obfs AEAD прямо поверх TURN relay, без DTLS ───
-		obfsCfg := NewObfsConfig(tp.ObfsMode)
-		obfsWriteState := NewObfsState()
+		obfsCfg, obfsWriteState, err := newOfferingObfs(tp.ObfsMode)
+		if err != nil {
+			return false, err
+		}
 		activeConn = &obfsDirectConn{
 			relay:      relay,
 			peer:       peer,
@@ -333,8 +358,10 @@ func RunSession(
 		var dtlsObfsCfg *ObfsConfig
 		var obfsWriteState *ObfsState
 		if useWrap {
-			dtlsObfsCfg = NewObfsConfig(tp.ObfsMode)
-			obfsWriteState = NewObfsState()
+			dtlsObfsCfg, obfsWriteState, err = newOfferingObfs(tp.ObfsMode)
+			if err != nil {
+				return false, err
+			}
 		}
 
 		relayWg.Add(2)
@@ -348,8 +375,8 @@ func RunSession(
 		go func() {
 			defer relayWg.Done()
 			defer sessCancel()
-			// Max incoming: RTP header (12) + AEAD tag (16) + padding.
-			readBufLen := readBufSize + 80
+			// Account for the RTP extension header, AEAD tag, and padding.
+			readBufLen := readBufSize + 128
 			buf := make([]byte, readBufLen)
 			plain := make([]byte, readBufSize)
 			var replay replayWindow
@@ -369,9 +396,10 @@ func RunSession(
 						log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
 						continue
 					}
-					if !replay.accept(payload) {
+					if !replay.Accept(tp.WrapKey, payload) {
 						continue
 					}
+					negotiateRTP(obfsWriteState, tp.WrapKey, dtlsObfsCfg, payload)
 					payload = plain[:m]
 				}
 				if atomic.CompareAndSwapUint32(&firstWrapUp, 0, 1) {
@@ -388,6 +416,7 @@ func RunSession(
 			defer relayWg.Done()
 			defer sessCancel()
 			b := make([]byte, readBufSize)
+			var wrapBuffer []byte
 			for {
 				n, _, readErr := pipeA.ReadFrom(b)
 				if readErr != nil {
@@ -396,11 +425,12 @@ func RunSession(
 				out := b[:n]
 				if useWrap {
 					if dtlsObfsCfg != nil && obfsWriteState != nil {
-						wrapped, wrapErr := obfsWrapPacket(tp.WrapKey, out, dtlsObfsCfg, obfsWriteState)
+						wrapped, wrapErr := obfsWrapPacketInto(tp.WrapKey, out, dtlsObfsCfg, obfsWriteState, wrapBuffer)
 						if wrapErr != nil {
 							log.Printf("[СЕССИЯ #%d] OBFS wrap: %v", sessionID, wrapErr)
 							return
 						}
+						wrapBuffer = wrapped[:0]
 						out = wrapped
 					}
 				}
@@ -442,7 +472,9 @@ func RunSession(
 			return false, fmt.Errorf("DTLS клиент: %w", err)
 		}
 
-		hctx, hcancel := context.WithTimeout(sessCtx, 50*time.Second)
+		handshakeTimeout := 50 * time.Second
+
+		hctx, hcancel := context.WithTimeout(sessCtx, handshakeTimeout)
 		log.Printf("[ВОРКЕР #%d] [DTLS] Рукопожатие (Handshake)...", sessionID)
 		err = dtlsConn.HandshakeContext(hctx)
 		hcancel()
@@ -463,19 +495,24 @@ func RunSession(
 	}
 	defer activeConn.Close()
 
-	stats.ActiveConnections.Add(1)
-	defer stats.ActiveConnections.Add(-1)
-
 	// Запрос конфига
-	if getConfig && configCh != nil && tp.RawMode {
-		ip, dnsCSV, mtu, confErr := RequestRawConfig(activeConn, deviceID, password)
+	requestConfig := getConfig && configCh != nil
+	if !requestConfig && tp.configReady != nil {
+		select {
+		case <-sessCtx.Done():
+			return false, sessCtx.Err()
+		case <-tp.configReady:
+		}
+	}
+	if requestConfig && tp.RawMode {
+		ip, dnsCSV, mtu, confErr := RequestRawConfig(sessCtx, activeConn, deviceID, password, configResponseTimeout)
 		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
+			if getVkAuthMode() == vkAuthModeTeams || strings.Contains(confErr.Error(), "FATAL_AUTH") {
 				return false, confErr
 			}
+
 			log.Printf("[ВОРКЕР #%d] Ошибка RAW-конфига: %v", sessionID, confErr)
-		} else if ip != "" {
+		} else if ip != "" && getConfig && configCh != nil {
 			conf := fmt.Sprintf("RAWCONF:%s|%s|%d", ip, dnsCSV, mtu)
 			select {
 			case configCh <- conf:
@@ -485,18 +522,24 @@ func RunSession(
 				configDelivered = true
 				log.Printf("[ВОРКЕР #%d] RAW-конфиг уже был доставлен другим воркером", sessionID)
 			}
-		} else {
+		} else if ip == "" {
+			if getVkAuthMode() == vkAuthModeTeams {
+				return false, errors.New("VPS ещё не выдал RAW-конфиг")
+			}
 			log.Printf("[ВОРКЕР #%d] Сервер ещё не назначил raw IP, повторим позже", sessionID)
 		}
-	} else if getConfig && configCh != nil {
-		conf, confErr := RequestConfig(activeConn, localPort, deviceID, password)
+	} else if requestConfig {
+		conf, confErr := RequestConfig(sessCtx, activeConn, localPort, deviceID, password, configResponseTimeout)
 		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
+			if getVkAuthMode() == vkAuthModeTeams || strings.Contains(confErr.Error(), "FATAL_AUTH") {
 				return false, confErr
 			}
+
 			log.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, confErr)
-		} else if conf != "" {
+		} else if conf != "" && getConfig && configCh != nil {
+			if _, err := requestReady(sessCtx, activeConn, "READY", 10*time.Second); err != nil {
+				return false, err
+			}
 			select {
 			case configCh <- conf:
 				configDelivered = true
@@ -505,15 +548,41 @@ func RunSession(
 				configDelivered = true
 				log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
 			}
-		} else {
+		} else if conf == "" {
+			if getVkAuthMode() == vkAuthModeTeams {
+				return false, errors.New("VPS ещё не выдал WireGuard-конфиг")
+			}
 			log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал WireGuard-конфиг, повторим позже", sessionID)
+		}
+	} else if tp.RawMode {
+		ip, _, _, err := RequestRawConfig(sessCtx, activeConn, deviceID, password, 10*time.Second)
+		if err != nil {
+			return false, err
+		}
+		if ip == "" {
+			return false, errors.New("сервер не подтвердил RAW-поток")
 		}
 	} else {
 		if authErr := SendAuth(activeConn, deviceID, password); authErr != nil {
-			log.Printf("[ВОРКЕР #%d] Ошибка авторизации: %v", sessionID, authErr)
+			return false, authErr
 		}
 	}
-
+	if requestConfig && !configDelivered {
+		return false, errors.New("сервер не выдал конфигурацию туннеля")
+	}
+	if !tp.RawMode && !requestConfig {
+		if _, err := requestReady(sessCtx, activeConn, "READY", 10*time.Second); err != nil {
+			return configDelivered, err
+		}
+	}
+	if configDelivered && tp.configReady != nil {
+		tp.configOnce.Do(func() { close(tp.configReady) })
+	}
+	stats.ActiveConnections.Add(1)
+	defer stats.ActiveConnections.Add(-1)
+	if getVkAuthMode() == vkAuthModeTeams {
+		confirmTeamsStored(getCacheID(creds.CacheStreamID), creds.User)
+	}
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
 
 	// Регистрация в диспетчере
@@ -570,6 +639,9 @@ func RunSession(
 			case <-sessCtx.Done():
 				return
 			case <-t.C:
+				if recentlySent() {
+					continue
+				}
 				size := keepaliveMinSize + rand.Intn(keepaliveMaxSize)
 				pkt := getPktBuf(size)
 				pkt[0] = keepaliveByte
@@ -634,10 +706,17 @@ func RunSession(
 			// пока очередь SendCh/PrioCh этого воркера копится и/или дропается
 			// диспетчером выше (см. readLoop в dispatcher.go).
 			_ = activeConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			if sessCtx.Err() != nil {
+				putPktBuf(pkt)
+				return
+			}
 			if atomic.CompareAndSwapUint32(&firstWireWrite, 0, 1) {
 				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Отправлен ПЕРВЫЙ пакет в соединение (%d байт)", sessionID, len(pkt))
 			}
 			written, writeErr := activeConn.Write(pkt)
+			if writeErr == nil && len(pkt) != 0 && pkt[0] != keepaliveByte {
+				lastRelayWrite.Store(int64(time.Since(startedAt)))
+			}
 			if tp.RawMode {
 				if writeErr != nil {
 					d.rawStats.sendErrors.Add(1)
@@ -665,6 +744,9 @@ func RunSession(
 		b := make([]byte, 2000)
 		for {
 			_ = activeConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
+			if sessCtx.Err() != nil {
+				return
+			}
 			n, readErr := activeConn.Read(b)
 			if readErr != nil {
 				if sessCtx.Err() != nil {
@@ -741,9 +823,8 @@ func RunPing(
 	tp *TurnParams,
 	peer *net.UDPAddr,
 	creds *Credentials,
+	deviceID, password string,
 ) (int64, error) {
-	startPing := time.Now()
-
 	if len(creds.TurnURLs) == 0 {
 		return 0, fmt.Errorf("нет TURN URL")
 	}
@@ -799,6 +880,15 @@ func RunPing(
 	}
 	defer relay.Close()
 
+	if tp.RawMode || tp.NoTLS {
+		cfg, state, err := newOfferingObfs(tp.ObfsMode)
+		if err != nil {
+			return 0, err
+		}
+		conn := &obfsDirectConn{relay: relay, peer: peer, wrapKey: tp.WrapKey, cfg: cfg, writeState: state}
+		return requestReady(ctx, conn, fmt.Sprintf("PROBE:%s|%s", deviceID, password), 10*time.Second)
+	}
+
 	pipeA, pipeB := connutil.AsyncPacketPipe()
 	defer pipeA.Close()
 	defer pipeB.Close()
@@ -813,15 +903,17 @@ func RunPing(
 	var obfsCfg *ObfsConfig
 	var obfsWriteState *ObfsState
 	if useWrap {
-		obfsCfg = NewObfsConfig(tp.ObfsMode)
-		obfsWriteState = NewObfsState()
+		obfsCfg, obfsWriteState, err = newOfferingObfs(tp.ObfsMode)
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	// relay → pipeA
 	go func() {
 		defer relayWg.Done()
 		defer sessCancel()
-		buf := make([]byte, readBufSize+80)
+		buf := make([]byte, readBufSize+128)
 		plain := make([]byte, readBufSize)
 		var replay replayWindow
 		for {
@@ -838,9 +930,10 @@ func RunPing(
 				if err != nil {
 					continue
 				}
-				if !replay.accept(payload) {
+				if !replay.Accept(tp.WrapKey, payload) {
 					continue
 				}
+				negotiateRTP(obfsWriteState, tp.WrapKey, obfsCfg, payload)
 				payload = plain[:m]
 			}
 			_, _ = pipeA.WriteTo(payload, peer)
@@ -889,7 +982,9 @@ func RunPing(
 	}
 	defer dtlsConn.Close()
 
-	hctx, hcancel := context.WithTimeout(sessCtx, 15*time.Second)
+	handshakeTimeout := 15 * time.Second
+
+	hctx, hcancel := context.WithTimeout(sessCtx, handshakeTimeout)
 	defer hcancel()
 
 	err = dtlsConn.HandshakeContext(hctx)
@@ -897,7 +992,5 @@ func RunPing(
 		return 0, err
 	}
 
-	rtt := time.Since(startPing).Milliseconds()
-	// Handshake completes -> we have a successful round trip!
-	return rtt, nil
+	return requestReady(ctx, dtlsConn, fmt.Sprintf("PROBE:%s|%s", deviceID, password), 10*time.Second)
 }

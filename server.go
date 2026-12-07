@@ -3,11 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,7 +29,6 @@ import (
 
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
-	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
 
@@ -186,6 +183,7 @@ type Database struct {
 	Orders         map[string]*Order         `json:"orders"`
 	SupportTickets map[string]*SupportTicket `json:"support_tickets"`
 	VKHashes       []string                  `json:"vk_hashes"`
+	OKCallLinks    []string                  `json:"ok_call_links,omitempty"`
 	// LastNotification is retained only to migrate databases written by versions
 	// that stored a single broadcast. New code uses Notifications exclusively.
 	LastNotification   NotificationRecord           `json:"last_notification,omitempty"`
@@ -786,6 +784,7 @@ func cloneDatabaseLocked() *Database {
 		Orders:             make(map[string]*Order, len(db.Orders)),
 		SupportTickets:     make(map[string]*SupportTicket, len(db.SupportTickets)),
 		VKHashes:           append([]string(nil), db.VKHashes...),
+		OKCallLinks:        append([]string(nil), db.OKCallLinks...),
 		Notifications:      append([]NotificationRecord(nil), db.Notifications...),
 		NotificationNextID: db.NotificationNextID,
 		PushRegistrations:  make(map[string]*PushRegistration, len(db.PushRegistrations)),
@@ -959,9 +958,14 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 	// Устанавливаем команды для синей кнопки Menu
 	go func() {
 		cmds := `{"commands":[
-        {"command":"new","description":"Создать подписку"},
-        {"command":"list","description":"Список подписок"},
+        {"command":"start","description":"Открыть Hoplet"},
+        {"command":"help","description":"Помощь"},
         {"command":"panel","description":"Панель управления"},
+        {"command":"list","description":"Список подписок"},
+        {"command":"push","description":"Отправить push"},
+        {"command":"pushuser","description":"Push пользователю"},
+        {"command":"notify","description":"Новое уведомление"},
+        {"command":"cancel","description":"Отменить текущее действие"},
         {"command":"cabinet","description":"Личный кабинет"},
         {"command":"support","description":"Служба поддержки"}
 ]}`
@@ -1063,10 +1067,18 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 					continue
 				}
 
-				if u.CallbackQuery.Message.Chat.ID == adminID {
+				if isAuthorizedAdminCallback(adminID, actor.UserID, u.CallbackQuery.Message.Chat.ID) {
 					data := u.CallbackQuery.Data
 					log.Println("[BOT] Callback received")
 					answerCallback(token, u.CallbackQuery.ID)
+					if strings.HasPrefix(data, "r_") {
+						resolved, ok := consumeTelegramCallback(data)
+						if !ok {
+							editTelegramPlain(token, adminID, u.CallbackQuery.Message.MessageID, "⚠️ Эта кнопка устарела или уже была использована. Обновите экран.", map[string]interface{}{"inline_keyboard": [][]map[string]interface{}{telegramNavRow("panel_main")}})
+							continue
+						}
+						data = resolved
+					}
 					if handleCallback(
 						token,
 						adminID,
@@ -1192,17 +1204,17 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 						var kb []map[string]interface{}
 						kb = append(kb, map[string]interface{}{
 							"text":          "📂 Получить .conf файл",
-							"callback_data": "getfile_" + pass,
+							"callback_data": telegramSensitiveCallback("getfile_" + pass),
 						})
 						if entry.IsDeactivated {
 							kb = append(kb, map[string]interface{}{
 								"text":          "✅ Активировать",
-								"callback_data": "react_" + pass,
+								"callback_data": telegramSensitiveCallback("react_" + pass),
 							})
 						} else {
 							kb = append(kb, map[string]interface{}{
 								"text":          "⏸ Деактивировать",
-								"callback_data": "deact_" + pass,
+								"callback_data": telegramSensitiveCallback("deact_" + pass),
 							})
 						}
 						if !hasDevices {
@@ -1210,14 +1222,15 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 						} else {
 							kb = append(kb, map[string]interface{}{
 								"text":          "🗑 Отвязать ВСЕ устройства",
-								"callback_data": "unbind_" + pass,
+								"callback_data": telegramSensitiveCallback("unbind_" + pass),
 							})
 						}
 
+						kb = append(kb, adminDeviceLimitButton(pass))
 						if linkedUser, ok := findUserBySubscriptionID(pass); ok && linkedUser != nil {
 							kb = append(kb, map[string]interface{}{
 								"text":          "👤 Карточка пользователя",
-								"callback_data": "usercard_" + pass,
+								"callback_data": telegramSensitiveCallback("usercard_" + pass),
 							})
 						}
 
@@ -1232,12 +1245,12 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 
 						kb = append(kb, map[string]interface{}{
 							"text":          "📅 Управление сроком",
-							"callback_data": "expiremenu_" + pass,
+							"callback_data": telegramSensitiveCallback("expiremenu_" + pass),
 						})
 
 						kb = append(kb, map[string]interface{}{
 							"text":          "🗑 Удалить подписку",
-							"callback_data": "confirm_delsub_" + pass,
+							"callback_data": telegramSensitiveCallback("confirm_delsub_" + pass),
 						})
 
 						kb = append(kb, map[string]interface{}{
@@ -1337,12 +1350,20 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 						sendTelegram(token, adminID, "🔒 Главный пароль установлен. Его экспорт через Telegram отключён.", nil)
 
 					} else if data == "ports_def" {
+						if !telegramSubscriptionWizardReadyForPorts() {
+							showStaleAdminCallback(token, adminID, u.CallbackQuery.Message.MessageID)
+							continue
+						}
 						tgState.TempPorts = "56000,56001,9000"
 						tgState.WaitingForPorts = true
 
 						cmd := strings.Join(db.VKHashes, ",")
 						handleTelegramInput(token, adminID, cmd, wgDev)
 					} else if data == "ports_custom" {
+						if !telegramSubscriptionWizardReadyForPorts() {
+							showStaleAdminCallback(token, adminID, u.CallbackQuery.Message.MessageID)
+							continue
+						}
 						tgState.WaitingForPorts = true
 						sendTelegram(token, adminID, "⚙️ Укажите через запятую 3 порта (DTLS,WG,TUN):\nНапример: 56000,56001,9000", nil)
 
@@ -1458,19 +1479,19 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 									{
 										{
 											"text":          "➕ Продлить",
-											"callback_data": "extend_" + pass,
+											"callback_data": telegramSensitiveCallback("extend_" + pass),
 										},
 									},
 									{
 										{
 											"text":          "✏️ Установить остаток дней",
-											"callback_data": "setdays_" + pass,
+											"callback_data": telegramSensitiveCallback("setdays_" + pass),
 										},
 									},
 									{
 										{
 											"text":          "◀️ Назад",
-											"callback_data": "viewpass_" + pass,
+											"callback_data": telegramSensitiveCallback("viewpass_" + pass),
 										},
 									},
 								},
@@ -1516,13 +1537,13 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 									{
 										{
 											"text":          "🗑 Да, удалить",
-											"callback_data": "delsub_" + pass,
+											"callback_data": telegramSensitiveCallback("delsub_" + pass),
 										},
 									},
 									{
 										{
 											"text":          "❌ Отмена",
-											"callback_data": "viewpass_" + pass,
+											"callback_data": telegramSensitiveCallback("viewpass_" + pass),
 										},
 									},
 								},
@@ -1641,6 +1662,19 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 					continue
 				}
 
+				if !isAuthorizedAdminCallback(adminID, actor.UserID, u.CallbackQuery.Message.Chat.ID) && u.CallbackQuery.Message.Chat.ID == adminID {
+					answerCallback(token, u.CallbackQuery.ID)
+					log.Printf("[BOT] denied admin callback")
+					continue
+				}
+
+				if !isAuthorizedAdminCallback(adminID, actor.UserID, u.CallbackQuery.Message.Chat.ID) && isAdminTelegramCallback(u.CallbackQuery.Data) {
+					answerCallback(token, u.CallbackQuery.ID)
+					sendTelegramPlain(token, actor.ChatID, "Команда доступна только администратору.", nil)
+					log.Printf("[BOT] denied admin callback")
+					continue
+				}
+
 				if handleCabinetCallback(
 					token,
 					actor,
@@ -1650,6 +1684,11 @@ func botLoop(token string, adminIDstr string, wgDev *device.Device) {
 				) {
 					continue
 				}
+
+				// Always acknowledge unknown or obsolete callback data so Telegram
+				// does not leave the client button in a loading state.
+				answerCallback(token, u.CallbackQuery.ID)
+				continue
 			}
 
 			// ═══ Текстовые команды ═══
@@ -1980,7 +2019,7 @@ func sendPasswordList(
 			txt += fmt.Sprintf("%s *%s* (%s)\n", status, label, expiry)
 			inlineKb = append(inlineKb, map[string]interface{}{
 				"text":          "🔍 " + label,
-				"callback_data": "viewpass_" + p,
+				"callback_data": telegramSensitiveCallback("viewpass_" + p),
 			})
 		}
 	}
@@ -2043,10 +2082,7 @@ func answerCallback(token, callbackID string) {
 }
 
 func maskPassword(pass string) string {
-	if len(pass) <= 3 {
-		return pass
-	}
-	return pass[:3] + "****"
+	return "[redacted]"
 }
 
 func sendTelegram(token string, chatID int64, text string, replyMarkup interface{}) {
@@ -2763,43 +2799,30 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 		maxDevs = 1
 	}
 
-	boundDevices := len(entry.DeviceIDs)
-	if boundDevices == 0 && entry.DeviceID != "" {
-		boundDevices = 1
-	}
-
 	deviceID := r.FormValue("device_id")
-	primaryDeviceID := entry.DeviceID
 	deviceIDs := append([]string(nil), entry.DeviceIDs...)
+	if len(deviceIDs) == 0 && entry.DeviceID != "" && entry.DeviceID != "multi" {
+		deviceIDs = []string{entry.DeviceID}
+	}
 	expiresAt := entry.ExpiresAt
 	dbMutex.Unlock()
 
 	isCurrentBound := false
 	activeCount := 0
-
 	activeDevicesMu.Lock()
-	if len(deviceIDs) == 0 && primaryDeviceID != "" {
-		if primaryDeviceID == deviceID {
+	for _, id := range deviceIDs {
+		if id == deviceID {
 			isCurrentBound = true
 		}
-		if count := activeDevices[primaryDeviceID]; count > 0 {
-			activeCount = 1
-		}
-	} else {
-		for _, id := range deviceIDs {
-			if id == deviceID {
-				isCurrentBound = true
-			}
-			if count := activeDevices[id]; count > 0 {
-				activeCount++
-			}
+		if activeDevices[id] > 0 {
+			activeCount++
 		}
 	}
 	activeDevicesMu.Unlock()
 
 	resp := map[string]interface{}{
 		"max_devices":         maxDevs,
-		"bound_devices":       boundDevices,
+		"bound_devices":       len(deviceIDs),
 		"active_devices":      activeCount,
 		"is_current_bound":    isCurrentBound,
 		"expires_at":          expiresAt,
@@ -2850,6 +2873,9 @@ func handleAPIProfileUnbind(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	listen := flag.String("listen", "0.0.0.0:56000", "DTLS адрес")
+	apiListen := flag.String("api-listen", "", "HTTP(S) control API address (defaults to -listen)")
+	apiCert := flag.String("api-tls-cert", "", "TLS certificate for the control API")
+	apiKey := flag.String("api-tls-key", "", "TLS private key for the control API")
 	listenDirect := flag.String("listen-direct", "", "Direct UDP адрес")
 	listenRaw := flag.String("listen-raw", "", "Raw TUN UDP адрес")
 	wgPort := flag.Int("wg-port", defaultInternalWGPort, "WireGuard UDP порт")
@@ -2875,6 +2901,12 @@ func main() {
 		"YooKassa Secret Key",
 	)
 	flag.Parse()
+	if (*apiCert == "") != (*apiKey == "") {
+		log.Fatal("Both -api-tls-cert and -api-tls-key must be given")
+	}
+	if *apiListen == "" {
+		*apiListen = *listen
+	}
 	yookassaShopID = *ykShopID
 	yookassaSecretKey = *ykSecretKey
 	telegramPaymentsProviderToken = *tgPaymentsProviderToken
@@ -3016,6 +3048,7 @@ func main() {
 			}
 		})
 		mux.HandleFunc("/api/payment/webhook", paymentWebhookHandler)
+
 		mux.HandleFunc("/api/admin/login", adminLoginHandler)
 		mux.HandleFunc("/api/admin/stats", adminStatsHandler)
 		mux.HandleFunc("/api/admin/change-password", changePasswordHandler)
@@ -3085,9 +3118,16 @@ func main() {
 			mux.ServeHTTP(w, r)
 		})
 
-		log.Printf("[API] HTTP API started on %s", *listen)
-
-		if err := http.ListenAndServe(*listen, handler); err != nil {
+		api := &http.Server{Addr: *apiListen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+		var err error
+		if *apiCert != "" {
+			log.Printf("[API] HTTPS API started on %s", api.Addr)
+			err = api.ListenAndServeTLS(*apiCert, *apiKey)
+		} else {
+			log.Printf("[API] HTTP API started on %s", api.Addr)
+			err = api.ListenAndServe()
+		}
+		if err != nil {
 			log.Printf("[API] %v", err)
 		}
 
@@ -3146,7 +3186,7 @@ func main() {
 				go func(pc net.PacketConn, addr net.Addr) {
 					c := &directConn{pc: pc, addr: addr}
 					defer c.Close()
-					handleConn(ctx, c, fmt.Sprintf("127.0.0.1:%d", *wgPort), wgDev, keys)
+					handleConn(ctx, c, fmt.Sprintf("127.0.0.1:%d", *wgPort), wgDev, keys, nil)
 				}(pc, remoteAddr)
 			}
 		}()
@@ -3196,6 +3236,7 @@ func main() {
 	}
 
 	wgEndpoint := fmt.Sprintf("127.0.0.1:%d", *wgPort)
+	relayPool := &wireGuardRelayPool{endpoint: wgEndpoint}
 
 	log.Printf("   DTLS: %s | WG: %s | NAT: %s", *listen, wgEndpoint, natType)
 	if strings.TrimSpace(*listenDirect) != "" {
@@ -3224,17 +3265,17 @@ func main() {
 		go func(c net.Conn) {
 			defer wg.Done()
 			defer c.Close()
-			handleConn(ctx, c, wgEndpoint, wgDev, keys)
+			handleConn(ctx, c, wgEndpoint, wgDev, keys, relayPool)
 		}(dtlsConn)
 	}
 }
 
 // ==================== Обработка соединений ====================
 
-func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgDev *device.Device, keys *wgKeys) {
+func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgDev *device.Device, keys *wgKeys, relayPool *wireGuardRelayPool) {
 	atomic.AddInt64(&totalConns, 1)
 
-	var connDeviceID string
+	var connDeviceID, connPassword string
 
 	if dtlsConn, ok := clientConn.(*dtls.Conn); ok {
 		hctx, hcancel := context.WithTimeout(ctx, 60*time.Second)
@@ -3261,6 +3302,9 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 
 	firstPacket := buf[:n]
 	firstStr := string(firstPacket)
+	if handleTransportProbe(clientConn, firstStr) {
+		return
+	}
 
 	if strings.HasPrefix(firstStr, "GETCONF:") {
 		parts := strings.Split(strings.TrimSpace(strings.TrimPrefix(firstStr, "GETCONF:")), "|")
@@ -3296,6 +3340,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			dbMutex.Unlock()
 		} else if valid {
 			connDeviceID = deviceID
+			connPassword = password
 
 			// Сохраняем БД, так как canConnectAndBind мог внести привязку нового устройства
 			if isGenPass {
@@ -3361,6 +3406,13 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		}
 
 		connDeviceID = deviceID
+		if len(parts) > 1 {
+			connPassword = parts[1]
+		}
+		if reason := transportAccessDenial(clientConn, deviceID, connPassword); reason != "" {
+			_, _ = clientConn.Write([]byte("DENIED:" + reason))
+			return
+		}
 
 		clientConn.SetReadDeadline(time.Now().Add(5 * time.Minute))
 		n, err = clientConn.Read(buf)
@@ -3383,23 +3435,6 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		firstPacket = buf[:n]
 	}
 
-	// WG прокси
-	wgConn, err := net.Dial("udp", wgEndpoint)
-	if err != nil {
-		return
-	}
-	defer wgConn.Close()
-
-	if uc, ok := wgConn.(*net.UDPConn); ok {
-		uc.SetReadBuffer(2 * 1024 * 1024)
-		uc.SetWriteBuffer(2 * 1024 * 1024)
-	}
-
-	if _, err := wgConn.Write(firstPacket); err != nil {
-		return
-	}
-	atomic.AddInt64(&totalBytesFromClient, int64(len(firstPacket)))
-
 	// Трекинг онлайн-статуса
 	if connDeviceID != "" {
 		activeDevicesMu.Lock()
@@ -3413,6 +3448,28 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			}
 			activeDevicesMu.Unlock()
 		}()
+	}
+
+	if relayPool != nil {
+		if key, ok := wireGuardRelayIdentity(clientConn, connDeviceID, connPassword); ok &&
+			relayPool.proxy(ctx, key, clientConn, firstPacket) {
+			return
+		}
+	}
+
+	// Connections without a shared relay keep their own WireGuard socket.
+	wgConn, err := net.Dial("udp", wgEndpoint)
+	if err != nil {
+		return
+	}
+	defer wgConn.Close()
+	setWireGuardRelayBuffers(wgConn)
+
+	if !isRawKeepalive(firstPacket) {
+		if _, err := wgConn.Write(firstPacket); err != nil {
+			return
+		}
+		atomic.AddInt64(&totalBytesFromClient, int64(len(firstPacket)))
 	}
 
 	pctx, pcancel := context.WithCancel(ctx)
@@ -3443,8 +3500,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			if err != nil {
 				return
 			}
-			// Skip DTLS keepalive packets (1-byte 0xFF ping from client)
-			if nn == 1 && (*b)[0] == 0xFF {
+			if isRawKeepalive((*b)[:nn]) {
 				continue
 			}
 			atomic.AddInt64(&totalBytesFromClient, int64(nn))
@@ -3565,7 +3621,7 @@ func (l *directUDPListener) sessionFor(ctx context.Context, remote *net.UDPAddr,
 
 	go func() {
 		defer session.Close()
-		handleConn(ctx, session, wgEndpoint, wgDev, keys)
+		handleConn(ctx, session, wgEndpoint, wgDev, keys, nil)
 	}()
 	return session
 }
@@ -3702,13 +3758,6 @@ const (
 
 // ==================== RTP Обфускация ====================
 
-type ObfsConfig struct {
-	SSRC        uint32
-	PayloadType uint8
-	PaddingMax  int
-}
-
-var aeadCache sync.Map
 var wrapCredentialBindings sync.Map
 
 func wrapConnectionBindingID(local, remote net.Addr) string {
@@ -3719,6 +3768,10 @@ func wrapConnectionBindingID(local, remote net.Addr) string {
 }
 
 func connectionCredentialMatches(conn net.Conn, password string) bool {
+	return checkConnectionCredential(conn, password, false)
+}
+
+func checkConnectionCredential(conn net.Conn, password string, requireBinding bool) bool {
 	if conn == nil || password == "" {
 		return false
 	}
@@ -3744,161 +3797,7 @@ func connectionCredentialMatches(conn net.Conn, password string) bool {
 		}
 		return false
 	}
-	return true
-}
-
-func getAEAD(key []byte) (cipher.AEAD, error) {
-	if len(key) != wrapKeyLen {
-		return nil, fmt.Errorf("obfs: key must be %d bytes", wrapKeyLen)
-	}
-	keyStr := string(key)
-	if val, ok := aeadCache.Load(keyStr); ok {
-		return val.(cipher.AEAD), nil
-	}
-	aead, err := chacha20poly1305.New(key)
-	if err != nil {
-		return nil, err
-	}
-	aeadCache.Store(keyStr, aead)
-	return aead, nil
-}
-
-type ObfsState struct {
-	mu      sync.Mutex
-	initSeq uint16
-	initTs  uint32
-	count   uint64
-}
-
-func NewObfsConfig() *ObfsConfig {
-	var buf [4]byte
-	rand.Read(buf[:])
-	return &ObfsConfig{
-		SSRC:        binary.BigEndian.Uint32(buf[:]),
-		PayloadType: 111,
-		PaddingMax:  24,
-	}
-}
-
-func NewObfsState() *ObfsState {
-	var buf [6]byte
-	rand.Read(buf[:])
-	return &ObfsState{
-		initSeq: binary.BigEndian.Uint16(buf[0:2]),
-		initTs:  binary.BigEndian.Uint32(buf[2:6]),
-		count:   0,
-	}
-}
-
-func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) []byte {
-	n := make([]byte, 12)
-	binary.BigEndian.PutUint32(n[0:4], ssrc)
-	binary.BigEndian.PutUint16(n[4:6], seq)
-	binary.BigEndian.PutUint32(n[8:12], ts)
-	return n
-}
-
-func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
-	if len(key) != wrapKeyLen {
-		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
-	}
-	if len(payload) == 0 {
-		return nil, errors.New("obfs: empty payload")
-	}
-	state.mu.Lock()
-	c := state.count
-	state.count++
-	state.mu.Unlock()
-
-	seq := state.initSeq + uint16(c)
-	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
-
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
-	padRand := 0
-	if cfg.PaddingMax > 0 {
-		var rndBuf [1]byte
-		rand.Read(rndBuf[:])
-		padRand = int(rndBuf[0]) % cfg.PaddingMax
-	}
-	padTotal := padRand + 1
-	outLen := 12 + len(payload) + chacha20poly1305.Overhead + padTotal
-	out := make([]byte, outLen)
-
-	out[0] = 0x80 | 0x20
-	out[1] = cfg.PayloadType & 0x7F
-	binary.BigEndian.PutUint16(out[2:4], seq)
-	binary.BigEndian.PutUint32(out[4:8], ts)
-	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
-
-	aead, err := getAEAD(key)
-	if err != nil {
-		return nil, fmt.Errorf("obfs: cipher init: %w", err)
-	}
-	sealed := aead.Seal(out[12:12], nonce, payload, out[:12])
-	padStart := 12 + len(sealed)
-	if padRand > 0 {
-		rand.Read(out[padStart : padStart+padRand])
-	}
-	out[outLen-1] = byte(padTotal)
-	return out, nil
-}
-
-func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
-	if len(key) != wrapKeyLen {
-		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
-	}
-	if len(wire) < 13 {
-		return 0, errors.New("obfs: packet too short")
-	}
-	if (wire[0] >> 6) != 2 {
-		return 0, errors.New("obfs: not RTP v2")
-	}
-	headerLen := 12
-	if wire[0]&0x10 != 0 {
-		headerLen = 24
-	}
-	if len(wire) < headerLen+1 {
-		return 0, errors.New("obfs: packet too short for declared extension")
-	}
-	seq := binary.BigEndian.Uint16(wire[2:4])
-	ts := binary.BigEndian.Uint32(wire[4:8])
-	ssrc := binary.BigEndian.Uint32(wire[8:12])
-
-	payloadEnd := len(wire)
-	if wire[0]&0x20 != 0 {
-		padLen := int(wire[len(wire)-1])
-		if padLen == 0 || padLen > payloadEnd-headerLen {
-			return 0, fmt.Errorf("obfs: invalid padding length %d", padLen)
-		}
-		payloadEnd -= padLen
-	}
-	ciphertextLen := payloadEnd - headerLen
-	if ciphertextLen <= chacha20poly1305.Overhead {
-		return 0, errors.New("obfs: no payload")
-	}
-	if ciphertextLen-chacha20poly1305.Overhead > len(dst) {
-		return 0, errors.New("obfs: dst buffer too small")
-	}
-	nonce := obfsBuildNonce(ssrc, seq, ts)
-	aead, err := getAEAD(key)
-	if err != nil {
-		return 0, fmt.Errorf("obfs: cipher init: %w", err)
-	}
-	plain, err := aead.Open(dst[:0], nonce, wire[headerLen:payloadEnd], wire[:headerLen])
-	if err != nil {
-		return 0, fmt.Errorf("obfs: auth: %w", err)
-	}
-	return len(plain), nil
-}
-func obfsIsRTPPacket(wire []byte) bool {
-	if len(wire) < 13 {
-		return false
-	}
-	if (wire[0] >> 6) != 2 {
-		return false
-	}
-	pt := wire[1] & 0x7F
-	return pt == 111 || pt == 96
+	return !requireBinding
 }
 
 func listenWrapped(addr *net.UDPAddr, keys *wrapKeyStore) (dtlsnet.PacketListener, error) {
@@ -3947,16 +3846,33 @@ type wrapPacketConn struct {
 	authLog   int32
 	obfsCfg   *ObfsConfig
 	obfsWrite *ObfsState
+	mu        sync.Mutex
+	replay    replayWindow
+	peerExt   bool
+	peerDual  bool
 }
 
+var errRTPReplay = errors.New("wrap: replay")
+
 func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.readWrappedPacket(p)
+		if !errors.Is(err, errRTPReplay) {
+			return n, addr, err
+		}
+	}
+}
+
+func (c *wrapPacketConn) readWrappedPacket(p []byte) (int, net.Addr, error) {
 	// Extra space for RTP header (12) + AEAD tag (16) + padding.
-	buf := make([]byte, len(p)+80)
+	buf := make([]byte, len(p)+128)
 	n, addr, err := c.inner.ReadFrom(buf)
 	if err != nil {
 		return 0, addr, err
 	}
 	raw := buf[:n]
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	if atomic.LoadInt32(&c.selected) == 0 {
 		key, keyID, m, uErr := c.keys.Unwrap(raw, p)
@@ -3971,8 +3887,12 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if c.bindingID != "" {
 			wrapCredentialBindings.Store(c.bindingID, keyID)
 		}
-		c.obfsCfg = NewObfsConfig()
-		c.obfsWrite = NewObfsState()
+		if err := c.prepareRTP(raw[1] & 0x7f); err != nil {
+			return 0, addr, err
+		}
+		if !c.acceptRTP(raw) {
+			return 0, addr, errRTPReplay
+		}
 		atomic.StoreInt32(&c.selected, 1)
 		if atomic.CompareAndSwapInt32(&c.authLog, 0, 1) {
 			log.Printf("[WRAP] OK: ключ выбран для %s (keys=%d)", addr.String(), c.keys.Count())
@@ -3993,25 +3913,76 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			if c.bindingID != "" {
 				wrapCredentialBindings.Store(c.bindingID, keyID)
 			}
-			c.obfsCfg = NewObfsConfig()
-			c.obfsWrite = NewObfsState()
+			c.replay = replayWindow{}
+			c.peerExt, c.peerDual = false, false
+			if err := c.prepareRTP(raw[1] & 0x7f); err != nil {
+				return 0, addr, err
+			}
+			if !c.acceptRTP(raw) {
+				return 0, addr, errRTPReplay
+			}
 			log.Printf("[WRAP] Обновлен ключ на лету для %s (пароль изменился/обновился)", addr.String())
 			return m2, addr, nil
 		}
 		return 0, addr, fmt.Errorf("obfs unwrap: %w", uErr)
 	}
+	if !c.acceptRTP(raw) {
+		return 0, addr, errRTPReplay
+	}
 	return m, addr, nil
 }
 
+func (c *wrapPacketConn) prepareRTP(payloadType byte) error {
+	mode := "audio"
+	if payloadType == 96 {
+		mode = "video"
+	}
+	cfg, err := NewObfsConfig(mode)
+	if err != nil {
+		return err
+	}
+	state, err := NewObfsState()
+	if err != nil {
+		return err
+	}
+	state.AnnounceDual()
+	c.obfsCfg, c.obfsWrite = cfg, state
+	return nil
+}
+
+func (c *wrapPacketConn) acceptRTP(raw []byte) bool {
+	if !c.replay.Accept(c.key, raw) {
+		return false
+	}
+	c.peerExt = c.peerExt || obfsPeerWantsExtension(raw)
+	c.peerDual = c.peerDual || obfsPeerAcceptsDual(raw) || c.replay.Paired()
+	return true
+}
+
+var wrapSendBuffers = sync.Pool{New: func() any { buf := make([]byte, 0, 1728); return &buf }}
+
 func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.mu.Lock()
 	if atomic.LoadInt32(&c.selected) == 0 || len(c.key) != wrapKeyLen {
+		c.mu.Unlock()
 		return 0, errors.New("wrap: key not selected")
 	}
-	if c.obfsCfg == nil || c.obfsWrite == nil {
-		c.obfsCfg = NewObfsConfig()
-		c.obfsWrite = NewObfsState()
+	if c.obfsWrite == nil {
+		if err := c.prepareRTP(111); err != nil {
+			c.mu.Unlock()
+			return 0, err
+		}
 	}
-	wrapped, wErr := obfsWrapPacket(c.key, p, c.obfsCfg, c.obfsWrite)
+	if c.peerExt {
+		c.obfsWrite.EnableExtension()
+	}
+	if c.peerDual {
+		c.obfsWrite.EnableDual(c.key, c.obfsCfg.SSRC)
+	}
+	buffer := wrapSendBuffers.Get().(*[]byte)
+	defer wrapSendBuffers.Put(buffer)
+	wrapped, wErr := obfsWrapPacket(c.key, p, c.obfsCfg, c.obfsWrite, *buffer)
+	c.mu.Unlock()
 	if wErr != nil {
 		return 0, fmt.Errorf("obfs wrap: %w", wErr)
 	}
@@ -4022,6 +3993,8 @@ func (c *wrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *wrapPacketConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.bindingID != "" {
 		wrapCredentialBindings.Delete(c.bindingID)
 	}

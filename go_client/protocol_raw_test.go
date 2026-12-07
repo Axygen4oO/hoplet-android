@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"testing"
@@ -67,7 +68,7 @@ func (c *fakeAuthConn) SetWriteDeadline(time.Time) error { return nil }
 func TestRequestRawConfigUsesRawPayloadAndParsesResponse(t *testing.T) {
 	conn := newFakeRawConfigConn("RAWCONF:10.0.0.2|1.1.1.1,8.8.8.8|1280")
 
-	ip, dnsCSV, mtu, err := RequestRawConfig(conn, "device-123", "secret-pass")
+	ip, dnsCSV, mtu, err := RequestRawConfig(context.Background(), conn, "device-123", "secret-pass", configResponseTimeout)
 	if err != nil {
 		t.Fatalf("RequestRawConfig returned error: %v", err)
 	}
@@ -82,7 +83,7 @@ func TestRequestRawConfigUsesRawPayloadAndParsesResponse(t *testing.T) {
 func TestRequestRawConfigNoConf(t *testing.T) {
 	conn := newFakeRawConfigConn("NOCONF")
 
-	ip, dnsCSV, mtu, err := RequestRawConfig(conn, "device-123", "secret-pass")
+	ip, dnsCSV, mtu, err := RequestRawConfig(context.Background(), conn, "device-123", "secret-pass", configResponseTimeout)
 	if err != nil {
 		t.Fatalf("RequestRawConfig returned error: %v", err)
 	}

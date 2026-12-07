@@ -36,9 +36,12 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import com.wdtt.client.ConnectionProfile
 import com.wdtt.client.DeployManager
+import com.wdtt.client.ProfilesStore
 import com.wdtt.client.SettingsStore
 import com.wdtt.client.TunnelManager
+import com.wdtt.client.TransportMode
 import com.wdtt.client.WDTTColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -88,6 +91,7 @@ fun DeployTab() {
 
     var showSecretsDialog by remember { mutableStateOf(false) }
     var showUninstallDialog by remember { mutableStateOf(false) }
+
 
     var showSuccessBanner by rememberSaveable { mutableStateOf(false) }
     var successCountdown by rememberSaveable { mutableIntStateOf(5) }
@@ -288,6 +292,7 @@ fun DeployTab() {
             Button(
                 onClick = {
                     if (ip.isBlank() || !hasSshCredentials || savedMainPass.isBlank()) return@Button
+                    val host = ip
                     val effectiveLogin = if (login.isBlank()) "root" else login
                     val effectiveDtlsPort = if (savedManualPorts) savedServerDtlsPort.coerceIn(1, 65535) else 56000
                     val effectiveWgPort = if (savedManualPorts) savedServerWgPort.coerceIn(1, 65535) else 56001
@@ -307,7 +312,7 @@ fun DeployTab() {
 
                             val success = performDeploy(
                                 context = appContext,
-                                host = ip,
+                                host = host,
                                 user = effectiveLogin,
                                 port = savedSshPort.toIntOrNull() ?: 22,
                                 sshAuth = sshAuth,
@@ -319,6 +324,7 @@ fun DeployTab() {
                                 directPort = if (savedManualPorts) savedServerDirectPort.coerceIn(1, 65535) else 56002,
                                 dns1 = dns1,
                                 dns2 = dns2,
+
                                 onProgress = { p, s -> DeployManager.updateProgress(p, s) }
                             )
                             if (success) {
@@ -682,6 +688,7 @@ fun DeployTab() {
                         try {
                             DeployManager.startDeploy()
                             performUninstall(
+                                context = context.applicationContext,
                                 host = ip,
                                 user = effectiveLogin,
                                 port = savedSshPort.toIntOrNull() ?: 22,
@@ -725,9 +732,9 @@ private fun buildSshAuth(
 
 private class SSHClient(private val session: Session, private val pass: String) {
 
-    fun exec(command: String, timeout: Long = CMD_TIMEOUT): String {
+    fun exec(command: String, timeout: Long = CMD_TIMEOUT, requireSuccess: Boolean = false): String {
         if (!session.isConnected) {
-            DeployManager.writeError("SSH exec: сессия разорвана перед командой: ${command.take(80)}")
+            DeployManager.writeError("SSH exec: сессия разорвана перед командой")
             return "error: session is down"
         }
 
@@ -758,7 +765,7 @@ private class SSHClient(private val session: Session, private val pass: String) 
 
             while (!channel.isClosed || reader.ready() || errReader.ready()) {
                 if (System.currentTimeMillis() - startTime > timeout) {
-                    DeployManager.writeError("SSH timeout (${timeout/1000}s): ${command.take(80)}")
+                    DeployManager.writeError("SSH timeout (${timeout/1000}s)")
                     try { channel.disconnect() } catch (_: Exception) {}
                     return "error: timeout"
                 }
@@ -773,8 +780,8 @@ private class SSHClient(private val session: Session, private val pass: String) 
                         } else if (!line.contains("WDTT_PROGRESS")) {
                             val clean = line.replace(Regex("\u001B\\[[;\\d]*m"), "")
                             result.appendLine(clean)
-                            if (clean.contains("[✗]") || clean.contains("FAIL") ||
-                                (clean.contains("error", true) && !clean.contains("2>/dev/null"))) {
+                            if ((clean.contains("[✗]") || clean.contains("FAIL") ||
+                                (clean.contains("error", true) && !clean.contains("2>/dev/null")))) {
                                 DeployManager.writeError("REMOTE: $clean")
                                 TunnelManager.addDeployErrorLog("REMOTE: $clean")
                             }
@@ -795,9 +802,14 @@ private class SSHClient(private val session: Session, private val pass: String) 
                 if (!reader.ready() && !errReader.ready()) Thread.sleep(100)
             }
 
-            result.toString()
+            if (requireSuccess && channel.exitStatus != 0) {
+                DeployManager.writeError("SSH exec: код завершения ${channel.exitStatus}")
+                "error: exit ${channel.exitStatus}"
+            } else {
+                result.toString()
+            }
         } catch (e: Exception) {
-            DeployManager.writeError("SSH exec error: ${e.message} | cmd: ${command.take(80)}")
+            DeployManager.writeError("SSH exec error: ${e.message}")
             TunnelManager.addDeployErrorLog("SSH exec error: ${e.message}")
             "error: ${e.message}"
         } finally {
@@ -940,24 +952,21 @@ private suspend fun performDeploy(
         serverFile.delete()
 
         onProgress(0.08f, "Установка...")
+
         val output = ssh.exec(
             rootCommand("env WDTT_ARGS=${shellQuote(args)} WDTT_DTLS_PORT=$dtlsPort WDTT_WG_PORT=$wgPort WDTT_DIRECT_PORT=$directPort WDTT_SSH_PORT=$port bash /tmp/deploy.sh"),
-            timeout = CMD_TIMEOUT
+            timeout = CMD_TIMEOUT,
+            requireSuccess = true,
         )
 
-        if (output.contains("✅") || output.contains("Деплой успешно") || output.contains("active")) {
-            DeployManager.stopDeploy("success")
-            TunnelManager.addDeploySuccessLog("Деплой успешно завершен. Сервис активен.")
-            return@withContext true
-        } else if (output.contains("error:")) {
-            DeployManager.writeError("Deploy script output contains error")
-            DeployManager.stopDeploy("Ошибка выполнения скрипта (см. errors.log)")
+        if (output.lineSequence().none { it.trim() == "WDTT_DEPLOY_OK" }) {
+            DeployManager.stopDeploy("Ошибка выполнения скрипта. Проверьте логи деплоя.")
             return@withContext false
-        } else {
-            DeployManager.stopDeploy("success")
-            TunnelManager.addDeploySuccessLog("Деплой завершён. (Проверьте подключение)")
-            return@withContext true
         }
+        onProgress(1f, "Готово!")
+        DeployManager.stopDeploy("success")
+        TunnelManager.addDeploySuccessLog("Деплой успешно завершен. Сервис активен.")
+        true
 
     } catch (e: Exception) {
         DeployManager.writeError("Deploy critical: ${e.message}\n${e.stackTraceToString().take(500)}")
@@ -973,6 +982,7 @@ private suspend fun performDeploy(
 // ==================== Uninstall ====================
 
 private suspend fun performUninstall(
+    context: Context,
     host: String, user: String, port: Int,
     sshAuth: SshAuth,
     dtlsPort: Int, wgPort: Int, directPort: Int,
@@ -985,7 +995,7 @@ private suspend fun performUninstall(
         DeployManager.activeSession = session
         val ssh = SSHClient(session, sshAuth.sudoPassword)
 
-        onProgress(0.15f, "Остановка сервиса...")
+        onProgress(0.20f, "Остановка сервиса...")
         ssh.exec(
             rootCommand(
                 "systemctl unmask wdtt 2>/dev/null || true; " +
@@ -1248,7 +1258,7 @@ fun UninstallConfirmDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 HopletDialogBodyText(
-                    text = "Будут удалены: бинарник, systemd-сервис, бот, конфигурация Hoplet и только помеченные правила firewall/NAT для Hoplet.\n\nЭто действие необратимо."
+                    text = "Деплой удалит сервер Hoplet, его правила firewall/NAT.\n\nЭто действие необратимо."
                 )
                 OutlinedTextField(
                     value = confirmText,

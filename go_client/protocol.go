@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const configResponseTimeout = 45 * time.Second
 
 func fatalAuthError(reason string) error {
 	switch reason {
@@ -22,23 +25,13 @@ func fatalAuthError(reason string) error {
 }
 
 // RequestConfig запрашивает WireGuard конфиг через DTLS-соединение.
-func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string, error) {
+func RequestConfig(ctx context.Context, conn net.Conn, localPort, deviceID, password string, timeout time.Duration) (string, error) {
 	payload := fmt.Sprintf("GETCONF:%s|%s|%s", localPort, deviceID, password)
-	if _, err := conn.Write([]byte(payload)); err != nil {
-		return "", fmt.Errorf("отправка GETCONF: %w", err)
-	}
-
-	b := make([]byte, 4096)
-	if err := conn.SetReadDeadline(time.Now().Add(45 * time.Second)); err != nil {
-		return "", fmt.Errorf("установка дедлайна: %w", err)
-	}
-	n, err := conn.Read(b)
-	_ = conn.SetReadDeadline(time.Time{})
+	resp, err := exchangeConfig(ctx, conn, payload, "GETCONF", timeout)
 	if err != nil {
-		return "", fmt.Errorf("чтение ответа конфига: %w", err)
+		return "", err
 	}
 
-	resp := string(b[:n])
 	if resp == "NOCONF" {
 		return "", nil
 	}
@@ -59,24 +52,13 @@ func SendAuth(conn net.Conn, deviceID, password string) error {
 	return nil
 }
 
-func RequestRawConfig(conn net.Conn, deviceID, password string) (ip, dnsCSV string, mtu int, err error) {
+func RequestRawConfig(ctx context.Context, conn net.Conn, deviceID, password string, timeout time.Duration) (ip, dnsCSV string, mtu int, err error) {
 	payload := fmt.Sprintf("GETCONF_RAW:%s|%s", deviceID, password)
-	if _, err = conn.Write([]byte(payload)); err != nil {
-		return "", "", 0, fmt.Errorf("отправка GETCONF_RAW: %w", err)
-	}
-	rawDiagf("[RAW] GETCONF_RAW sent")
-
-	b := make([]byte, 4096)
-	if err = conn.SetReadDeadline(time.Now().Add(45 * time.Second)); err != nil {
-		return "", "", 0, fmt.Errorf("установка дедлайна: %w", err)
-	}
-	n, readErr := conn.Read(b)
-	_ = conn.SetReadDeadline(time.Time{})
-	if readErr != nil {
-		return "", "", 0, fmt.Errorf("чтение ответа RAWCONF: %w", readErr)
+	resp, err := exchangeConfig(ctx, conn, payload, "GETCONF_RAW", timeout)
+	if err != nil {
+		return "", "", 0, err
 	}
 
-	resp := string(b[:n])
 	if resp == "NOCONF" {
 		return "", "", 0, nil
 	}
@@ -96,4 +78,47 @@ func RequestRawConfig(conn net.Conn, deviceID, password string) (ip, dnsCSV stri
 	}
 	rawDiagf("[RAW] RAWCONF received")
 	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), mtuVal, nil
+}
+
+func exchangeConfig(ctx context.Context, conn net.Conn, payload, command string, timeout time.Duration) (string, error) {
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return "", fmt.Errorf("установка дедлайна %s: %w", command, err)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer func() {
+		if stop() {
+			_ = conn.SetDeadline(time.Time{})
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		return "", fmt.Errorf("отправка %s: %w", command, err)
+	}
+	if command == "GETCONF_RAW" {
+		rawDiagf("[RAW] GETCONF_RAW sent")
+	}
+	b := make([]byte, 4096)
+	n, err := conn.Read(b)
+	if err != nil {
+		return "", fmt.Errorf("чтение ответа %s: %w", command, err)
+	}
+	return string(b[:n]), nil
+}
+
+// requestReady measures a control round trip on the selected transport.
+func requestReady(ctx context.Context, conn net.Conn, command string, timeout time.Duration) (int64, error) {
+	start := time.Now()
+	response, err := exchangeConfig(ctx, conn, command, "READY", timeout)
+	if err != nil {
+		return 0, err
+	}
+	if reason, denied := strings.CutPrefix(response, "DENIED:"); denied {
+		return 0, fatalAuthError(reason)
+	}
+	if response != "READY_OK" {
+		return 0, fmt.Errorf("неожиданный ответ проверки транспорта")
+	}
+	return time.Since(start).Milliseconds(), nil
 }

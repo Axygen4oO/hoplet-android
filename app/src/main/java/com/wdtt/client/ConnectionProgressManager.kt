@@ -205,9 +205,9 @@ object ConnectionProgressManager {
         )
     }
 
-    fun markDisconnecting() {
+    fun markDisconnecting(showWhileIdle: Boolean = false) {
         val current = state.value
-        if (current.lifecycle == ConnectionLifecycle.IDLE ||
+        if ((!showWhileIdle && current.lifecycle == ConnectionLifecycle.IDLE) ||
             current.lifecycle == ConnectionLifecycle.DISCONNECTING
         ) {
             return
@@ -225,6 +225,7 @@ object ConnectionProgressManager {
             }
 
             val currentStages = LinkedHashMap(state.value.stageStatuses)
+            var elapsed = 0L
             for (stage in stageOrder.asReversed()) {
                 if (currentStages[stage] != StageStatus.WAITING) {
                     currentStages[stage] = StageStatus.WAITING
@@ -235,9 +236,11 @@ object ConnectionProgressManager {
                         )
                     }
                     delay(70)
+                    elapsed += 70L
                 }
             }
 
+            if (elapsed < 320L) delay(320L - elapsed)
             state.value = idleState()
         }
     }

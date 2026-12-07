@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"slices"
 )
 
 type DeviceNameRequest struct {
@@ -36,6 +37,14 @@ func deviceNameHandler(w http.ResponseWriter, r *http.Request) {
 	if entry == nil {
 		dbMutex.Unlock()
 		http.Error(w, "subscription not found", http.StatusNotFound)
+		return
+	}
+
+	bound := slices.Contains(entry.DeviceIDs, req.DeviceID) ||
+		len(entry.DeviceIDs) == 0 && entry.DeviceID != "multi" && entry.DeviceID == req.DeviceID
+	if !bound {
+		dbMutex.Unlock()
+		http.Error(w, "device not bound to subscription", http.StatusForbidden)
 		return
 	}
 

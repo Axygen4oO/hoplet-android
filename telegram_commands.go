@@ -8,6 +8,7 @@ func handleCommand(
 	cmd string,
 	wgDev *device.Device,
 ) bool {
+	cmd = commandName(cmd)
 
 	switch cmd {
 	case "/push":
@@ -21,17 +22,15 @@ func handleCommand(
 		return true
 
 	case "/cancel":
-		if hasActiveNotificationCompose() {
-			cancelNotificationCompose(token, adminID)
-			return true
+		if cancelAnyTelegramWizard() {
+			sendTelegramPlain(token, adminID, "✅ Текущее действие отменено.", nil)
+		} else {
+			sendTelegramPlain(token, adminID, "Активных действий нет.", nil)
 		}
-		if hasActivePushCompose() {
-			resetPushComposeState()
-			sendTelegramPlain(token, adminID, "Отправка push отменена.", nil)
-			return true
-		}
+		return true
 
 	case "/start", "/help":
+		clearAnyTelegramWizard()
 		showMainPanel(
 			token,
 			adminID,
@@ -41,6 +40,7 @@ func handleCommand(
 		return true
 
 	case "/panel":
+		clearAnyTelegramWizard()
 		showMainPanel(token, adminID, 0, false)
 		return true
 
@@ -56,4 +56,45 @@ func handleCommand(
 	}
 
 	return false
+}
+
+func commandName(cmd string) string {
+	for i, char := range cmd {
+		if char == ' ' || char == '\n' || char == '\t' {
+			return cmd[:i]
+		}
+	}
+	return cmd
+}
+
+func cancelAnyTelegramWizard() bool {
+	active := hasActiveNotificationCompose() || hasActivePushCompose() ||
+		tgState.WaitingForDevices || tgState.WaitingForPorts || tgState.WaitingForLabel || tgState.WaitingForPlan ||
+		tgState.WaitingExtendDays || tgState.WaitingSetDays || tgState.WaitingUserExtendDays ||
+		tgState.WaitingUserMessage || tgState.WaitingUserDeviceLimit || tgState.PendingUserDeviceLimit || tgState.WaitingBulkExtendDays
+	active = active || tgState.WaitingUserSearch
+	if !active {
+		return false
+	}
+	clearAnyTelegramWizard()
+	return true
+}
+
+func clearAnyTelegramWizard() {
+	resetPushComposeState()
+	resetNotificationComposeState()
+	resetAdminBulkExtendState()
+	resetAdminUserCardState()
+	tgState.WaitingForDevices = false
+	tgState.WaitingForPorts = false
+	tgState.WaitingForLabel = false
+	tgState.WaitingForPlan = false
+	tgState.WaitingExtendDays = false
+	tgState.WaitingSetDays = false
+	tgState.WaitingUserSearch = false
+	tgState.TargetPassword = ""
+	tgState.TempMaxDevs = 0
+	tgState.TempPorts = ""
+	tgState.TempLabel = ""
+	tgState.TempPlan = ""
 }
