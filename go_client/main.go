@@ -186,6 +186,7 @@ func main() {
 	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "анонимный путь VK TURN (vkcalls/legacy)")
 	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN кредами от аккаунта VK")
 	teamsCache := flag.String("teams-cache", "", "файл кэша VK Teams")
+	teamsQueueURL := flag.String("teams-queue-url", "", "HTTPS URL очереди звонков VK Teams")
 	goDNS := flag.String("go-dns", "yandex", "DNS для VK (yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
 	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video/unified)")
 	checkHashes := flag.Bool("check-hashes", false, "проверить приглашения на звонки и выйти")
@@ -215,6 +216,13 @@ func main() {
 	if teamsMode && !*checkHashes {
 		setTeamsCacheFile(*teamsCache)
 		hashes = []string{teamsLinkPlaceholder}
+		if *teamsQueueURL != "" {
+			acquire, err := teamsCallSlotAcquirer(*teamsQueueURL, *deviceID, *connPassword)
+			if err != nil {
+				log.Fatal(err)
+			}
+			teamsAcquireCallSlot = acquire
+		}
 	}
 	if *vkWorkerAccounts && (activeVkAuthMode != "account" || *pingOnly || *checkHashes) {
 		log.Fatal("[VK Auth] -vk-worker-accounts требует обычного подключения с -vk-auth account")
@@ -501,19 +509,19 @@ func main() {
 	var wg sync.WaitGroup
 	workerIDCounter := 1
 
-	var prevWaitReady <-chan struct{}
+	var prevWaitReady <-chan bool
 
 	for g := 0; g < numGroups; g++ {
 		isFirst := (g == 0)
 
-		var myWaitReady <-chan struct{}
-		var mySignalReady chan<- struct{}
+		var myWaitReady <-chan bool
+		var mySignalReady chan<- bool
 
 		if g > 0 {
 			myWaitReady = prevWaitReady
 		}
 		if g < numGroups-1 {
-			ch := make(chan struct{})
+			ch := make(chan bool, 1)
 			mySignalReady = ch
 			prevWaitReady = ch
 		}
@@ -541,7 +549,7 @@ func main() {
 		}
 
 		wg.Add(1)
-		go func(groupID int, isFirstGroup bool, configChan chan<- string, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
+		go func(groupID int, isFirstGroup bool, configChan chan<- string, workerIds []int, startHashIndex int, waitR <-chan bool, sigR chan<- bool) {
 			defer wg.Done()
 			WorkerGroup(groupsCtx, groupID, startHashIndex, tp, peer, disp, localPort,
 				isFirstGroup, configChan, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR, cancelGroups)

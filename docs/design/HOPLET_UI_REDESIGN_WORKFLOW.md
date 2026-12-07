@@ -11,7 +11,7 @@
 Этот документ не задает визуальный стиль и не заменяет дизайн-систему.  
 Он определяет процесс безопасного редизайна и должен использоваться вместе с:
 
-- [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md)
+- [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md)
 - [HOPLET_UI_INDEX.md](HOPLET_UI_INDEX.md)
 - [Cards.md](components/Cards.md)
 - [Buttons.md](components/Buttons.md)
@@ -52,7 +52,7 @@
 ### Шаг 1. Анализ экрана
 
 - Определить назначение экрана и его роль в приложении.
-- Определить тип экранного контекста по [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md): статусный экран, список, форма, логи, настройки, модальный сценарий.
+- Определить тип экранного контекста по [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md): статусный экран, список, форма, логи, настройки, модальный сценарий.
 - Зафиксировать, какие UI-части на экране уже существуют: карточки, поля, кнопки, списки, навигация, статусы, диалоги.
 - Отделить визуальные проблемы от логических и функциональных.
 
@@ -123,7 +123,7 @@
 
 Все изменения должны соответствовать:
 
-- [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md)
+- [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md)
 - [HOPLET_UI_INDEX.md](HOPLET_UI_INDEX.md)
 - соответствующим файлам из `docs/design/components/`
 
@@ -214,7 +214,7 @@
 Сослаться на:
 
 - [HOPLET_UI_REDESIGN_WORKFLOW.md](HOPLET_UI_REDESIGN_WORKFLOW.md)
-- [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md)
+- [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md)
 - [HOPLET_UI_INDEX.md](HOPLET_UI_INDEX.md)
 - нужные документы из `docs/design/components/`
 
@@ -235,7 +235,7 @@
 Любая новая UI-задача должна прямо ссылаться:
 
 - на этот workflow-документ;
-- на [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md);
+- на [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md);
 - на нужные документы из каталога компонентов.
 
 Если задача не ссылается на эти документы, она считается неполной.
@@ -300,7 +300,7 @@
 С момента создания этого документа все будущие задачи на изменение интерфейса Hoplet должны ссылаться на:
 
 - [HOPLET_UI_REDESIGN_WORKFLOW.md](HOPLET_UI_REDESIGN_WORKFLOW.md)
-- [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md)
+- [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md)
 - [HOPLET_UI_INDEX.md](HOPLET_UI_INDEX.md)
 - соответствующие документы из `docs/design/components/`
 

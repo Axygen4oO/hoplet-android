@@ -25,8 +25,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.wdtt.client.AppLinks
 import com.wdtt.client.R
-import com.wdtt.client.ui.AppCardDefaults
-import com.wdtt.client.ui.AppSectionCard
+import com.wdtt.client.ui.components.AppCardDefaults
+import com.wdtt.client.ui.components.AppSectionCard
 
 private fun openContact(context: Context, configuredUri: String, fallbackUri: String? = null) {
     if (configuredUri.isBlank()) return

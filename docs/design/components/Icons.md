@@ -1,6 +1,6 @@
 # Icons
 
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../../HOPLET_LIQUID_GLASS.md), раздел 12  
+Источник правил: [HOPLET_LIQUID_GLASS.md](../HOPLET_LIQUID_GLASS.md), раздел 12\
 Связанные документы: [Buttons.md](Buttons.md), [Navigation.md](Navigation.md), [Indicators.md](Indicators.md)
 
 ---

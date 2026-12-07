@@ -2,23 +2,23 @@
 
 Статус: официальный модульный каталог UI-компонентов Hoplet  
 Обновлено: 2026-07-26  
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md)
+Источник правил: [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md)
 
 ---
 
 ## Назначение
 
 Этот индекс связывает все модульные документы UI-системы Hoplet.  
-Он не заменяет [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md), а использует его как единственный источник визуальных правил.
+Он не заменяет [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md), а использует его как единственный источник визуальных правил.
 
 ---
 
 ## Как пользоваться комплектом
 
-1. Сначала читать [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md).
+1. Сначала читать [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md).
 2. Затем открыть нужную группу компонентов.
 3. Для размеров, отступов, радиусов, типографики и иконок использовать специализированные документы, а не дублировать значения в реализации.
-4. Если правило уже зафиксировано в [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md), документы ниже только уточняют область применения, ограничения и состав компонентов.
+4. Если правило уже зафиксировано в [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md), документы ниже только уточняют область применения, ограничения и состав компонентов.
 
 ---
 
@@ -41,7 +41,7 @@
 
 ## Карта зависимостей
 
-- Все документы опираются на [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md).
+- Все документы опираются на [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md).
 - [Cards.md](components/Cards.md), [Buttons.md](components/Buttons.md), [Inputs.md](components/Inputs.md), [Navigation.md](components/Navigation.md), [Lists.md](components/Lists.md), [Dialogs.md](components/Dialogs.md), [Indicators.md](components/Indicators.md) используют [Layout.md](components/Layout.md), [Typography.md](components/Typography.md) и [Icons.md](components/Icons.md) как справочники токенов.
 - [Typography.md](components/Typography.md) и [Icons.md](components/Icons.md) задают правила, которые не должны переопределяться в компонентных файлах.
 
@@ -49,7 +49,7 @@
 
 ## Экранные контексты
 
-В документации используются одни и те же экранные контексты из [HOPLET_LIQUID_GLASS.md](../../HOPLET_LIQUID_GLASS.md):
+В документации используются одни и те же экранные контексты из [HOPLET_LIQUID_GLASS.md](HOPLET_LIQUID_GLASS.md):
 
 - главный статусный экран;
 - экран списка;

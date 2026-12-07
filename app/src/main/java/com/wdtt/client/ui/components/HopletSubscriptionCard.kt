@@ -28,8 +28,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.wdtt.client.ui.AppCardDefaults
-import com.wdtt.client.ui.AppSectionCard
+import com.wdtt.client.ui.components.AppCardDefaults
+import com.wdtt.client.ui.components.AppSectionCard
 
 @Composable
 fun HopletSubscriptionCard(

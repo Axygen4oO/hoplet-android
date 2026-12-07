@@ -1,6 +1,6 @@
 # Buttons
 
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../../HOPLET_LIQUID_GLASS.md), раздел 7, а также 13, 14, 15, 17  
+Источник правил: [HOPLET_LIQUID_GLASS.md](../HOPLET_LIQUID_GLASS.md), раздел 7, а также 13, 14, 15, 17\
 Справочники: [Layout.md](Layout.md), [Typography.md](Typography.md), [Icons.md](Icons.md)
 
 ---

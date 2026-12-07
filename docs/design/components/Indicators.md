@@ -1,6 +1,6 @@
 # Indicators
 
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../../HOPLET_LIQUID_GLASS.md), раздел 3, 7, 15, 16, 17  
+Источник правил: [HOPLET_LIQUID_GLASS.md](../HOPLET_LIQUID_GLASS.md), раздел 3, 7, 15, 16, 17\
 Справочники: [Layout.md](Layout.md), [Typography.md](Typography.md), [Icons.md](Icons.md)
 
 ---

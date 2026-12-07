@@ -1,6 +1,6 @@
 # Cards
 
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../../HOPLET_LIQUID_GLASS.md), разделы 4, 5, 6, 13, 14, 15, 16, 17  
+Источник правил: [HOPLET_LIQUID_GLASS.md](../HOPLET_LIQUID_GLASS.md), разделы 4, 5, 6, 13, 14, 15, 16, 17\
 Справочники: [Layout.md](Layout.md), [Typography.md](Typography.md), [Icons.md](Icons.md)
 
 ---

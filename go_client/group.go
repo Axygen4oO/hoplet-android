@@ -72,15 +72,32 @@ func WorkerGroup(
 	pauseFlag *int32,
 	deviceID, password string,
 	stats *Stats,
-	waitReady <-chan struct{},
-	signalReady chan<- struct{},
+	waitReady <-chan bool,
+	signalReady chan<- bool,
 	cancelGroups context.CancelFunc,
 ) {
-	// Каскадный запуск: ждем свою очередь
+	teams := getVkAuthMode() == vkAuthModeTeams
+	var signalOnce sync.Once
+	signalNext := func(ready bool) {
+		if signalReady == nil {
+			return
+		}
+		signalOnce.Do(func() {
+			signalReady <- ready
+			close(signalReady)
+		})
+	}
+	if teams {
+		defer signalNext(false)
+	}
+
 	if waitReady != nil {
 		log.Printf("[ГРУППА #%d] Ожидание сигнала от предыдущей группы...", groupID)
 		select {
-		case <-waitReady:
+		case ready := <-waitReady:
+			if !ready {
+				return
+			}
 		case <-ctx.Done():
 			return
 		}
@@ -106,23 +123,37 @@ func WorkerGroup(
 	tryGuestAlternatives := getConfig && getVkAuthMode() == "anonymous"
 	hash, creds, err = fetchGroupTurnCredentials(ctx, groupID, tp.Hashes, hashIndex, tryGuestAlternatives, fetchCreds)
 	for delay := 5 * time.Second; err != nil; delay = min(2*delay, time.Minute) {
+		if ctx.Err() != nil {
+			return
+		}
 		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
 		if getConfig && errors.Is(err, errNoGuestCallLink) {
 			log.Print("VK_GUEST_LINKS_UNAVAILABLE")
 			cancelGroups()
 			return
 		}
-		if signalReady != nil {
-			close(signalReady)
-			signalReady = nil
+		if !teams {
+			signalNext(true)
 		}
 		if tp.VKWorkerAccounts {
 			return // An interactive login failure requires user action.
 		}
-		select {
-		case <-ctx.Done():
+		if errors.Is(err, errTeamsQueueDenied) {
+			if getConfig {
+				log.Printf("FATAL_AUTH: %v", err)
+			}
 			return
-		case <-time.After(delay):
+		}
+		if wait := teamsRetryAfter(err); wait > 0 {
+			if !waitForTeamsCall(ctx, max(wait, delay)) {
+				return
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
 		}
 		hash, creds, err = fetchGroupTurnCredentials(ctx, groupID, tp.Hashes, hashIndex, tryGuestAlternatives, fetchCreds)
 	}
@@ -174,14 +205,11 @@ func WorkerGroup(
 		return true
 	}
 
-	// Сигнализируем следующей группе, что мы успешно запустились (креды получены + 2 сек форы)
-	if signalReady != nil {
-		go func() {
-			delayMs := 500 + rand.Intn(250)
-			time.Sleep(time.Duration(delayMs) * time.Millisecond)
-			close(signalReady)
-			log.Printf("[ГРУППА #%d] Успешный старт! Передача эстафеты следующей группе...", groupID)
-		}()
+	var onWorkerReady func()
+	if teams {
+		onWorkerReady = func() { signalNext(true) }
+	} else if signalReady != nil {
+		time.AfterFunc(time.Duration(500+rand.Intn(250))*time.Millisecond, func() { signalNext(true) })
 	}
 
 	allocateTicker := time.NewTicker(allocateGateInterval)
@@ -226,7 +254,7 @@ func WorkerGroup(
 				}
 
 				configDelivered, sessErr := RunSession(ctx, tp, peer, d, localPort,
-					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C, onWorkerReady)
 
 				quotaRetry := false
 				fastRetry := false

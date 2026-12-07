@@ -67,6 +67,11 @@ object PingHelper {
             if (teams) {
                 val cache = java.io.File(context.filesDir, "teams_ping_creds.json")
                 cmd.addAll(listOf("-vk-auth", SettingsStore.VK_AUTH_TEAMS, "-teams-cache", cache.absolutePath))
+                val subscription = ControlApi.checkSubscription(
+                    PeerAddress.httpEndpoint(profile.peer, dtlsPort), profile.password, deviceId,
+                )
+                if (subscription.error != null) return@withContext -1L
+                subscription.teamsCallQueueUrl?.let { cmd.addAll(listOf("-teams-queue-url", it)) }
             } else {
                 val invitations = SettingsStore.normalizeVkHashes(profile.vkHashes).substringBefore(",")
                 if (invitations.isBlank()) return@withContext -1L

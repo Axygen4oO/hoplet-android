@@ -21,12 +21,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -69,6 +70,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
@@ -80,22 +83,24 @@ import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.wdtt.client.ui.AppUpdateDialog
-import com.wdtt.client.ui.WelcomeDialog
-import com.wdtt.client.ui.WelcomeDialogContext
-import com.wdtt.client.ui.ProfilesTab
-import com.wdtt.client.ui.HopletAlertDialog
-import com.wdtt.client.ui.HopletDialogBodyText
-import com.wdtt.client.ui.HopletPrimaryButton
-import com.wdtt.client.ui.HopletSectionTitle
-import com.wdtt.client.ui.HopletTextActionButton
-import com.wdtt.client.ui.FloatingToolbar
-import com.wdtt.client.ui.LogsTab
-import com.wdtt.client.ui.SettingsTab
-import com.wdtt.client.ui.DeployTab
-import com.wdtt.client.ui.ExceptionsTab
-import com.wdtt.client.ui.InfoTab
-import com.wdtt.client.ui.NotificationCenterDialog
+import com.wdtt.client.ui.dialogs.AppUpdateDialog
+import com.wdtt.client.ui.dialogs.WelcomeDialog
+import com.wdtt.client.ui.dialogs.WelcomeDialogContext
+import com.wdtt.client.ui.screens.ProfilesTab
+import com.wdtt.client.ui.components.HopletAlertDialog
+import com.wdtt.client.ui.components.HopletDialogBodyText
+import com.wdtt.client.ui.components.HopletGlassSurface
+import com.wdtt.client.ui.components.HopletPrimaryButton
+import com.wdtt.client.ui.components.HopletRevealEasing
+import com.wdtt.client.ui.components.HopletSectionTitle
+import com.wdtt.client.ui.components.HopletTextActionButton
+import com.wdtt.client.ui.components.FloatingToolbar
+import com.wdtt.client.ui.screens.LogsTab
+import com.wdtt.client.ui.screens.SettingsTab
+import com.wdtt.client.ui.screens.DeployTab
+import com.wdtt.client.ui.screens.ExceptionsTab
+import com.wdtt.client.ui.screens.InfoTab
+import com.wdtt.client.ui.dialogs.NotificationCenterDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -647,11 +652,16 @@ fun MainScreen(
                         }
                     }
             ) {
+                val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
                 AnimatedContent(
                     targetState = selectedTab,
                     transitionSpec = {
-                        (fadeIn(tween(220)) + slideInVertically(tween(240)) { it / 55 }) togetherWith
-                            (fadeOut(tween(130)) + slideOutVertically(tween(150)) { -it / 75 })
+                        val from = activeNavItems.indexOfFirst { it.id == initialState }
+                        val to = activeNavItems.indexOfFirst { it.id == targetState }
+                        val direction = if ((to > from) == isLtr) 1 else -1
+                        (fadeIn(tween(220)) +
+                            slideInHorizontally(tween(310, easing = HopletRevealEasing)) { direction * it / 14 }) togetherWith
+                            (fadeOut(tween(140)) + slideOutHorizontally(tween(210)) { -direction * it / 20 })
                     },
                     modifier = Modifier
                         .fillMaxSize()
@@ -887,11 +897,15 @@ private fun ProxyNavigationBar(
     val colors = MaterialTheme.colorScheme
     val selectedColor = colors.primary
     val unselectedColor = colors.onSurfaceVariant.copy(alpha = 0.86f)
-    val shellColor = colors.surfaceContainer.copy(alpha = 0.96f)
-    val shellBorder = HopletTheme.colors.border
-    val indicatorColor = colors.secondaryContainer.copy(alpha = 0.84f)
-    val indicatorBorder = Brush.linearGradient(
-        listOf(colors.secondary.copy(alpha = 0.42f), colors.primary.copy(alpha = 0.30f))
+    val shellColor = colors.surfaceContainer.copy(alpha = 0.76f)
+    val indicatorColor = colors.secondaryContainer.copy(alpha = 0.70f)
+    val indicatorBorder = BorderStroke(
+        1.dp,
+        Brush.linearGradient(
+            0f to colors.tertiary.copy(alpha = 0.55f),
+            0.54f to colors.secondary.copy(alpha = 0.13f),
+            1f to colors.primary.copy(alpha = 0.28f),
+        ),
     )
     val selectedVisualIndex = navItems.indexOfFirst { it.id == selectedTab }.coerceAtLeast(0)
     val indicatorIndex = remember { Animatable(selectedVisualIndex.toFloat()) }
@@ -904,10 +918,7 @@ private fun ProxyNavigationBar(
         } else {
             indicatorIndex.animateTo(
                 targetValue = selectedVisualIndex.toFloat(),
-                animationSpec = tween(
-                    durationMillis = 240,
-                    easing = CubicBezierEasing(0.2f, 0.9f, 0.24f, 1f),
-                ),
+                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
             )
         }
     }
@@ -922,11 +933,9 @@ private fun ProxyNavigationBar(
         val itemWidth = (maxWidth - trackPadding * 2) / navItems.size
         val indicatorOffset = trackPadding + itemWidth * dragVisualIndex
 
-        Surface(
+        HopletGlassSurface(
             shape = RoundedCornerShape(28.dp),
-            color = shellColor,
-            border = BorderStroke(1.dp, shellBorder),
-            tonalElevation = 0.dp,
+            tint = shellColor,
             shadowElevation = 6.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -935,10 +944,10 @@ private fun ProxyNavigationBar(
                     .fillMaxWidth()
                     .height(72.dp)
             ) {
-                Surface(
+                HopletGlassSurface(
                     shape = RoundedCornerShape(22.dp),
-                    color = indicatorColor,
-                    border = BorderStroke(1.dp, indicatorBorder),
+                    tint = indicatorColor,
+                    border = indicatorBorder,
                     modifier = Modifier
                         .offset { androidx.compose.ui.unit.IntOffset(x = indicatorOffset.roundToPx(), y = 0) }
                         .padding(vertical = 6.dp)

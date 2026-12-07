@@ -201,6 +201,7 @@ func RunSession(
 	deviceID, password string,
 	stats *Stats,
 	allocateGate <-chan time.Time,
+	onWorkerReady func(),
 ) (bool, error) {
 	configDelivered := false
 	var firstWrapUp uint32
@@ -593,6 +594,9 @@ func RunSession(
 	}
 	d.Register(slot)
 	defer d.Unregister(slot)
+	if onWorkerReady != nil {
+		onWorkerReady()
+	}
 
 	// Proxy activeConn ↔ Dispatcher
 	var proxyWg sync.WaitGroup

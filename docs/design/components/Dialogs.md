@@ -1,6 +1,6 @@
 # Dialogs
 
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../../HOPLET_LIQUID_GLASS.md), раздел 4, 14, 15, 16, 17  
+Источник правил: [HOPLET_LIQUID_GLASS.md](../HOPLET_LIQUID_GLASS.md), раздел 4, 14, 15, 16, 17\
 Справочники: [Layout.md](Layout.md), [Typography.md](Typography.md), [Buttons.md](Buttons.md), [Inputs.md](Inputs.md)
 
 ---

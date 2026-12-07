@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	neturl "net/url"
 	"os"
 	"path/filepath"
@@ -125,6 +127,13 @@ func goodTurnReply() string {
 func TestTeamsDiskCacheSurvivesRestartAndDrop(t *testing.T) {
 	mints := withFakeSource(t, fakeTeams(t, time.Now(), goodTurnReply()))
 	setTeamsCacheFile(filepath.Join(t.TempDir(), "creds.json"))
+	permissions := 0
+	previousAcquire := teamsAcquireCallSlot
+	t.Cleanup(func() { teamsAcquireCallSlot = previousAcquire })
+	teamsAcquireCallSlot = func(context.Context) error {
+		permissions++
+		return nil
+	}
 	fetch := func(streamID int) {
 		t.Helper()
 		if _, err := fetchTeamsCredentials(context.Background(), teamsLinkPlaceholder, streamID); err != nil {
@@ -139,8 +148,8 @@ func TestTeamsDiskCacheSurvivesRestartAndDrop(t *testing.T) {
 	fetch(200) // другая группа — свои креды
 	dropTeamsStored(getCacheID(100))
 	fetch(100)
-	if *mints != 3 {
-		t.Fatalf("mints = %d, want 3", *mints)
+	if *mints != 3 || permissions != *mints {
+		t.Fatalf("mints = %d, queue permissions = %d, want 3 each", *mints, permissions)
 	}
 	if _, ok := loadTeamsStored(getCacheID(100), time.Now().Add(7*time.Hour)); !ok {
 		t.Error("entry with 50 min left not reused")
@@ -151,6 +160,62 @@ func TestTeamsDiskCacheSurvivesRestartAndDrop(t *testing.T) {
 	info, err := os.Stat(teamsCacheFile)
 	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Errorf("cache file mode: %v %v", info, err)
+	}
+}
+
+func TestTeamsHTTP429HonorsRetryAfterBeforeParsingTheBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "180")
+		http.Error(w, "try later", http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	post, err := newTeamsPost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mints := withFakeSource(t, func(ctx context.Context, _, ct, body string, headers map[string]string) (map[string]interface{}, string, error) {
+		return post(ctx, server.URL, ct, body, headers)
+	})
+	for range 2 {
+		_, err := fetchTeamsCredentials(context.Background(), teamsLinkPlaceholder, 100)
+		if wait := teamsRetryAfter(err); wait < 175*time.Second || wait > 180*time.Second {
+			t.Fatalf("expected the provider's 180-second delay, got %v (%v)", wait, err)
+		}
+	}
+	if *mints != 1 {
+		t.Fatalf("attempted %d guest registrations during the pause", *mints)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if wait := retryAfterDelay(now.Add(3*time.Minute).Format(http.TimeFormat), now); wait != 3*time.Minute {
+		t.Fatalf("HTTP-date Retry-After = %v", wait)
+	}
+}
+
+func TestTeamsCredentialsAloneDoNotReleaseNextGroup(t *testing.T) {
+	previousMode := getVkAuthMode()
+	setVkAuthMode(vkAuthModeTeams)
+	t.Cleanup(func() { setVkAuthMode(previousMode) })
+	mints := withFakeSource(t, fakeTeams(t, time.Now(), goodTurnReply()))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tp := &TurnParams{Hashes: []string{teamsLinkPlaceholder}}
+	next := make(chan bool, 1)
+	var pause int32
+	WorkerGroup(ctx, 91, 0, tp, nil, nil, "9000", true, nil,
+		nil, &pause, "device", "", nil, nil, next, cancel)
+	if *mints != 1 {
+		t.Fatalf("first group should have obtained credentials, attempted %d mints", *mints)
+	}
+	after := make(chan bool, 1)
+	WorkerGroup(ctx, 92, 0, tp, nil, nil, "9000", false, nil,
+		nil, &pause, "device", "", nil, next, after, cancel)
+	select {
+	case ready := <-after:
+		if ready || *mints != 1 {
+			t.Fatalf("next group started without READY, attempted %d mints", *mints)
+		}
+	case <-ctx.Done():
+		t.Fatal("downstream group did not exit")
 	}
 }
 

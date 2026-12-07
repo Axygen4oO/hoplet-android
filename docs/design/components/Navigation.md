@@ -1,6 +1,6 @@
 # Navigation
 
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../../HOPLET_LIQUID_GLASS.md), раздел 5, 10, 16, 17  
+Источник правил: [HOPLET_LIQUID_GLASS.md](../HOPLET_LIQUID_GLASS.md), раздел 5, 10, 16, 17\
 Справочники: [Layout.md](Layout.md), [Typography.md](Typography.md), [Icons.md](Icons.md), [Buttons.md](Buttons.md), [Inputs.md](Inputs.md)
 
 ---

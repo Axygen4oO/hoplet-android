@@ -30,6 +30,7 @@ import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -101,6 +102,7 @@ object TunnelManager {
     @Volatile private var recoveryGeneration = 0L
     @Volatile private var networkPaused = false
     @Volatile private var subscriptionChecked = false
+    @Volatile private var teamsCallQueueUrl: String? = null
 
     private const val STALE_STATS_MS = 90_000L
     private const val HEALTH_CHECK_GRACE_MS = 120_000L
@@ -464,6 +466,7 @@ val showBlockerWarning = MutableStateFlow(false)
                 recoveryGeneration++
                 networkPaused = false
                 subscriptionChecked = false
+                teamsCallQueueUrl = null
             }
             val generation = recoveryGeneration
 
@@ -635,17 +638,19 @@ val showBlockerWarning = MutableStateFlow(false)
                     android.provider.Settings.Secure.ANDROID_ID
                 ) ?: "unknown"
                 if (!subscriptionChecked) {
-                    val error = ControlApi.subscriptionError(
+                    val subscription = ControlApi.checkSubscription(
                         PeerAddress.httpEndpoint(params.host, params.dtlsPort), params.connectionPassword, androidId,
                     )
                     synchronized(startGate) {
                         if (!isActive || !canRecover(generation)) return@launch
+                        val error = subscription.error
                         if (error != null) {
                             updateLog("subscription_error", error, 99, true)
                             ConnectionProgressManager.failCurrent(error)
                             failStart(clearEnabled = true)
                             return@launch
                         }
+                        teamsCallQueueUrl = subscription.teamsCallQueueUrl
                         subscriptionChecked = true
                     }
                 }
@@ -660,6 +665,7 @@ val showBlockerWarning = MutableStateFlow(false)
                 cmd.addAll(listOf("-go-dns", params.goDnsArg, "-vk-auth", params.vkAuthMode))
                 if (teams) {
                     cmd.addAll(listOf("-teams-cache", SettingsStore.teamsCacheFile(appContext).absolutePath))
+                    teamsCallQueueUrl?.let { cmd.addAll(listOf("-teams-queue-url", it)) }
                 } else {
                     cmd.addAll(listOf("-vk", hashList.joinToString(","), "-captcha-mode", params.captchaMode))
                     if (!accountMode) cmd.addAll(listOf("-vk-anon-path", params.vkAnonPath))
@@ -759,8 +765,9 @@ val showBlockerWarning = MutableStateFlow(false)
                         updateLog("start_progress", "Туннель запускается…", 0, false)
                     }
                     val pendingWorkerAuth = AtomicInteger()
-                    startLogReader(proc, sessionId, generation, workerAccounts, pendingWorkerAuth)
-                    startWatchdog(params, sessionId, pendingWorkerAuth)
+                    val teamsWaitUntil = AtomicLong()
+                    startLogReader(proc, sessionId, generation, workerAccounts, pendingWorkerAuth, teamsWaitUntil)
+                    startWatchdog(sessionId, pendingWorkerAuth, teamsWaitUntil)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -805,6 +812,7 @@ val showBlockerWarning = MutableStateFlow(false)
         generation: Long,
         workerAccounts: List<Int>,
         pendingWorkerAuth: AtomicInteger,
+        teamsWaitUntil: AtomicLong,
     ) {
         readerJob = scope.launch {
             fun isCurrent() = canRecover(generation) && isActiveSession(sessionId, proc)
@@ -833,6 +841,24 @@ val showBlockerWarning = MutableStateFlow(false)
                     // Чистим лог от даты из Go (например, "2023/10/24 12:34:56.123456 [ВОРКЕР...")
                     val msgPrefixReplaced = line.replace(Regex("^\\d{4}/\\d{2}/\\d{2}\\s\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?\\s"), "")
                     val lineTrim = msgPrefixReplaced.trim()
+
+                    if (lineTrim.startsWith("TEAMS_WAIT_MILLIS|")) {
+                        val waitMs = lineTrim.substringAfter('|').toLongOrNull() ?: return@forEachLine
+                        val nowMs = SystemClock.elapsedRealtime()
+                        teamsWaitUntil.set(nowMs + waitMs.coerceIn(0L, Long.MAX_VALUE - nowMs))
+                        if (waitMs > 0) {
+                            val message = "Ожидание разрешения на звонок VK Teams…"
+                            if (ConnectionProgressManager.state.value.lifecycle == ConnectionLifecycle.CONNECTING) {
+                                ConnectionProgressManager.runStage(ConnectionStage.VK, statusText = message)
+                            }
+                            if (logs.value.none { it.key == "teams_call_wait" }) {
+                                updateLog("teams_call_wait", message, 0)
+                            }
+                        } else {
+                            logs.update { current -> current.filterNot { it.key == "teams_call_wait" } }
+                        }
+                        return@forEachLine
+                    }
 
                     val isError = lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) || lineTrim.contains("FAIL", true) || lineTrim.contains("timeout", true) || lineTrim.contains("refused", true) || lineTrim.contains("FATAL_AUTH", true)
 
@@ -1490,11 +1516,12 @@ val showBlockerWarning = MutableStateFlow(false)
     // ==================== WATCHDOG ====================
     // Проверяет, жив ли Go-процесс. Если умер — перезапускает.
     // Если процесс жив, но 0 воркеров уже 30 сек — тоже перезапуск (зомби).
-    private fun startWatchdog(params: TunnelParams, sessionId: Long, pendingWorkerAuth: AtomicInteger) {
+    private fun startWatchdog(sessionId: Long, pendingWorkerAuth: AtomicInteger, teamsWaitUntil: AtomicLong) {
         val noWorkersTimeout = 90_000L
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
-            val startupAtMs = android.os.SystemClock.elapsedRealtime()
+            val startupAtMs = SystemClock.elapsedRealtime()
+            var startupDeadline = startupAtMs + 120_000L
             var zeroWorkersSince = 0L
             delay(10_000) // Даём 10 сек на старт
             while (isActive && enabled.value && isActiveSession(sessionId)) {
@@ -1513,7 +1540,12 @@ val showBlockerWarning = MutableStateFlow(false)
                     return@launch // startWatchdog будет перезапущен из start()
                 }
 
-                if (!running.value && android.os.SystemClock.elapsedRealtime() - startupAtMs > 120_000L &&
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val waitUntil = teamsWaitUntil.get()
+                if (waitUntil > startupAtMs) {
+                    startupDeadline = maxOf(startupDeadline, waitUntil.coerceAtMost(Long.MAX_VALUE - 120_000L) + 120_000L)
+                }
+                if (!running.value && nowElapsed > startupDeadline &&
                     pendingWorkerAuth.get() == 0 && !ManlCaptchaWebViewManager.isCaptchaPending
                 ) {
                     updateLog("vpn_start_timeout", "Не удалось запустить VPN за 120 с. Переподключение…", 50, true)
@@ -1523,7 +1555,7 @@ val showBlockerWarning = MutableStateFlow(false)
 
                 // Детекция зомби: процесс жив, но 0 воркеров
                 val workers = activeWorkers.value
-                if (pendingWorkerAuth.get() > 0) {
+                if (pendingWorkerAuth.get() > 0 || (workers <= 0 && nowElapsed < waitUntil)) {
                     zeroWorkersSince = 0L
                 } else if (workers <= 0) {
                     if (zeroWorkersSince == 0L) {

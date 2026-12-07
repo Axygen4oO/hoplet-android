@@ -10,9 +10,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	neturl "net/url"
 	"strconv"
 	"strings"
@@ -56,6 +58,18 @@ const (
 // заголовка Date (для поправки на часы устройства).
 type teamsPost func(ctx context.Context, url, contentType, body string, headers map[string]string) (map[string]interface{}, string, error)
 
+type teamsRateLimitError struct{ until time.Time }
+
+func (*teamsRateLimitError) Error() string { return "VK Teams: пауза после rate limit" }
+
+func teamsRetryAfter(err error) time.Duration {
+	var limit *teamsRateLimitError
+	if errors.As(err, &limit) {
+		return max(0, time.Until(limit.until))
+	}
+	return 0
+}
+
 var (
 	teamsMu          sync.Mutex
 	teamsLastFetch   time.Time
@@ -89,6 +103,11 @@ func fetchTeamsCredentials(ctx context.Context, _ string, streamID int) (TurnCre
 		if err != nil {
 			return TurnCredentials{}, err
 		}
+		if teamsAcquireCallSlot != nil {
+			if err := teamsAcquireCallSlot(ctx); err != nil {
+				return TurnCredentials{}, err
+			}
+		}
 		log.Printf("[STREAM %d] [VK Teams] Регистрирую гостя и создаю звонок (попытка %d/%d)...", streamID, attempt, teamsAttempts)
 		creds, err := mintTeamsCredentials(ctx, post, time.Now)
 		teamsLastFetch = time.Now()
@@ -104,9 +123,11 @@ func fetchTeamsCredentials(ctx context.Context, _ string, streamID int) (TurnCre
 		if ctx.Err() != nil {
 			break
 		}
-		if strings.Contains(strings.ToLower(err.Error()), "rate limit") {
-			teamsLockedUntil = time.Now().Add(teamsRateLimitLockout)
-			break
+		var limit *teamsRateLimitError
+		if errors.As(err, &limit) || strings.Contains(strings.ToLower(err.Error()), "rate limit") {
+			wait := max(teamsRateLimitLockout, teamsRetryAfter(err))
+			teamsLockedUntil = time.Now().Add(wait)
+			return TurnCredentials{}, &teamsRateLimitError{until: teamsLockedUntil}
 		}
 	}
 	return TurnCredentials{}, lastErr
@@ -116,7 +137,7 @@ func fetchTeamsCredentials(ctx context.Context, _ string, streamID int) (TurnCre
 // Вызывается под teamsMu.
 func teamsWait(ctx context.Context, attempt int) error {
 	if left := time.Until(teamsLockedUntil); left > 0 {
-		return fmt.Errorf("VK Teams: пауза после rate limit ещё %v", left.Truncate(time.Second))
+		return &teamsRateLimitError{until: teamsLockedUntil}
 	}
 
 	recent := teamsRecent[:0]
@@ -127,7 +148,7 @@ func teamsWait(ctx context.Context, attempt int) error {
 	}
 	teamsRecent = recent
 	if len(teamsRecent) >= teamsBudget {
-		return fmt.Errorf("VK Teams: слишком много регистраций (%d за %v), жду", len(teamsRecent), teamsBudgetWindow)
+		return &teamsRateLimitError{until: teamsRecent[0].Add(teamsBudgetWindow)}
 	}
 
 	wait := teamsMinInterval - time.Since(teamsLastFetch)
@@ -175,6 +196,11 @@ func newTeamsPost() (teamsPost, error) {
 		}
 		defer resp.Body.Close()
 
+		if resp.StatusCode == http.StatusTooManyRequests {
+			now := time.Now()
+			wait := retryAfterDelay(resp.Header.Get("Retry-After"), now)
+			return nil, "", &teamsRateLimitError{until: now.Add(wait)}
+		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		if err != nil {
 			return nil, "", err

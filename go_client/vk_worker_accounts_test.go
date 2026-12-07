@@ -51,7 +51,7 @@ func TestWorkerAccountFailureLetsNextGroupStart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	params := &TurnParams{VKWorkerAccounts: true, Hashes: []string{"test-call"}}
-	nextReady := make(chan struct{})
+	nextReady := make(chan bool, 1)
 	done := make(chan struct{})
 	var pause int32
 	request := strconv.FormatUint(workerTurnRequestID.Load()+1, 10)
@@ -80,7 +80,10 @@ func TestWorkerAccountFailureLetsNextGroupStart(t *testing.T) {
 		t.Fatal("failed group did not finish")
 	}
 	select {
-	case <-nextReady:
+	case ready := <-nextReady:
+		if !ready {
+			t.Fatal("account failure blocked the next group")
+		}
 	default:
 		t.Fatal("the next group was left waiting after authorization failed")
 	}

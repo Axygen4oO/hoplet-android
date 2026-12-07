@@ -1,6 +1,6 @@
 # Typography
 
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../../HOPLET_LIQUID_GLASS.md), раздел 11  
+Источник правил: [HOPLET_LIQUID_GLASS.md](../HOPLET_LIQUID_GLASS.md), раздел 11\
 Связанные документы: [Cards.md](Cards.md), [Buttons.md](Buttons.md), [Layout.md](Layout.md), [Indicators.md](Indicators.md)
 
 ---

@@ -1,6 +1,6 @@
 # Layout
 
-Источник правил: [HOPLET_LIQUID_GLASS.md](../../../HOPLET_LIQUID_GLASS.md), раздел 13, 14, 16, 17  
+Источник правил: [HOPLET_LIQUID_GLASS.md](../HOPLET_LIQUID_GLASS.md), раздел 13, 14, 16, 17\
 Связанные документы: [Typography.md](Typography.md), [Icons.md](Icons.md), [Cards.md](Cards.md), [Indicators.md](Indicators.md)
 
 ---

@@ -8,6 +8,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+internal data class SubscriptionCheck(val error: String? = null, val teamsCallQueueUrl: String? = null)
+
 internal object ControlApi {
     fun open(endpoint: String, path: String): HttpURLConnection =
         openHttps("https://$endpoint", path)
@@ -26,7 +28,7 @@ internal object ControlApi {
             instanceFollowRedirects = false
         }
 
-    suspend fun subscriptionError(endpoint: String, password: String, deviceId: String): String? =
+    suspend fun checkSubscription(endpoint: String, password: String, deviceId: String): SubscriptionCheck =
         withContext(Dispatchers.IO) {
             try {
                 val conn = openSubscription(endpoint, "/api/profile/status").apply {
@@ -42,9 +44,11 @@ internal object ControlApi {
                         "&device_id=" + URLEncoder.encode(deviceId, "UTF-8")
                     conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                     when (conn.responseCode) {
-                        HttpURLConnection.HTTP_UNAUTHORIZED -> "Подписка недействительна. Свяжитесь с администратором."
-                        HttpURLConnection.HTTP_OK -> readSubscriptionError(conn.inputStream.bufferedReader().use { it.readText() })
-                        else -> null
+                        HttpURLConnection.HTTP_UNAUTHORIZED ->
+                            SubscriptionCheck("Подписка недействительна. Свяжитесь с администратором.")
+                        HttpURLConnection.HTTP_OK ->
+                            readSubscriptionStatus(endpoint, conn.inputStream.bufferedReader().use { it.readText() })
+                        else -> SubscriptionCheck()
                     }
                 } finally {
                     conn.disconnect()
@@ -53,13 +57,13 @@ internal object ControlApi {
                 throw e
             } catch (_: Exception) {
                 // An unavailable control API leaves the subscription check to the encrypted tunnel.
-                null
+                SubscriptionCheck()
             }
         }
 
-    private fun readSubscriptionError(body: String): String? {
+    internal fun readSubscriptionStatus(endpoint: String, body: String): SubscriptionCheck {
         val status = JSONObject(body)
-        return when (status.optString("subscription_status")) {
+        val error = when (status.optString("subscription_status")) {
             "expired" -> "Подписка истекла. Продлите её через администратора."
             "blocked" -> "Подписка заблокирована. Свяжитесь с администратором."
             else -> {
@@ -70,5 +74,9 @@ internal object ControlApi {
                 } else null
             }
         }
+        val queueUrl = if (error == null && status.optBoolean("teams_call_queue")) {
+            "${subscriptionOrigin(endpoint)}/api/profile/status?action=teams_call_slot"
+        } else null
+        return SubscriptionCheck(error, queueUrl)
     }
 }
